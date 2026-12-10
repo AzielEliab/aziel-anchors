@@ -157,14 +157,21 @@ t(() => assert.equal(assessRowTsa(sectigoRow(new Date(sectigoGt - 24 * 3600 * 10
 }).state, "bad"));
 const hourEarly = new Date(sectigoGt + 60 * 60 * 1000).toISOString();
 const monthEarly = new Date(sectigoGt + 30 * 24 * 3600 * 1000).toISOString();
-const skewInside = new Date(sectigoGt + TSA_GEN_TIME_SKEW_MS - 1000).toISOString();
-const skewOutside = new Date(sectigoGt + TSA_GEN_TIME_SKEW_MS + 1000).toISOString();
 const sectigoLate = { authority: "https://timestamp.sectigo.com", tsa_id: "sectigo" };
-for (const observedAt of [hourEarly, monthEarly, skewOutside]) {
+t(() => assert.equal(TSA_GEN_TIME_SKEW_MS, 300000));
+const earlyBy = (ms) => new Date(sectigoGt + ms).toISOString();
+for (const ms of [299999, 300000]) {
+  t(() => assert.equal(assessRowTsa(sectigoRow(earlyBy(ms)), sectigoData).state, "ok"));
+  t(() => assert.equal(assessRowTsa({ statement: { n: 1, observed_at: earlyBy(ms) }, tsa: { token: rejected, authority: "https://freetsa.org" } }, sectigoData, { lateFile: sectigoTok, lateMeta: sectigoLate }).state, "late"));
+}
+for (const ms of [300001, 301000]) {
+  t(() => assert.equal(assessRowTsa(sectigoRow(earlyBy(ms)), sectigoData).state, "bad"));
+  t(() => assert.equal(assessRowTsa({ statement: { n: 1, observed_at: earlyBy(ms) }, tsa: { token: rejected, authority: "https://freetsa.org" } }, sectigoData, { lateFile: sectigoTok, lateMeta: sectigoLate }).state, "bad"));
+}
+for (const observedAt of [hourEarly, monthEarly]) {
   t(() => assert.equal(assessRowTsa(sectigoRow(observedAt), sectigoData).state, "bad"));
   t(() => assert.equal(assessRowTsa(sectigoRow(observedAt), sectigoData, { lateFile: sectigoTok, lateMeta: sectigoLate }).state, "bad"));
 }
-t(() => assert.equal(assessRowTsa(sectigoRow(skewInside), sectigoData).state, "ok"));
 t(() => assert.equal(primaryGenTimeOk("not-a-date", "not-a-time"), false));
 t(() => assert.equal(primaryGenTimeOk("2026-12-10T00:00:00.000Z", ""), false));
 t(() => assert.equal(genTimeOk("2026-12-10T00:00:00.000Z", "nope", { graceMs: Infinity }), false));
@@ -174,6 +181,18 @@ t(() => assert.equal(claimsAgree({ authority: "https://timestamp.sectigo.com" },
 t(() => assert.equal(claimsAgree({ tsa_id: "sectigo" }, { id: "sectigo", authority: "https://timestamp.sectigo.com" }, { requireBoth: true }), false));
 t(() => assert.equal(claimsAgree(sectigoLate, { id: "sectigo", authority: "https://timestamp.sectigo.com" }, { requireBoth: true }), true));
 t(() => assert.equal(claimsAgree({ authority: "https://freetsa.org" }, { id: "freetsa", authority: "https://freetsa.org" }), true));
+const freetsaVerified = { id: "freetsa", authority: "https://freetsa.org" };
+t(() => assert.equal(claimsAgree({ authority: "https://freetsa.org", tsa_id: "sectigo" }, freetsaVerified, { requireBoth: true }), false));
+t(() => assert.equal(claimsAgree({ authority: "https://freetsa.org", tsa_id: "" }, freetsaVerified, { requireBoth: true }), false));
+t(() => assert.equal(claimsAgree({ authority: "https://freetsa.org", tsa_id: "freetsa" }, freetsaVerified, { requireBoth: true }), true));
+t(() => assert.equal(assessRowTsa({ statement: { n: 1, observed_at: new Date(sectigoGt).toISOString() }, tsa: { token: rejected, authority: "https://freetsa.org" } }, sectigoData, {
+  lateFile: sectigoTok,
+  lateMeta: { authority: "https://timestamp.sectigo.com", tsa_id: "freetsa" },
+}).state, "bad"));
+t(() => assert.equal(assessRowTsa({ statement: { n: 1, observed_at: new Date(sectigoGt).toISOString() }, tsa: { token: rejected, authority: "https://freetsa.org" } }, sectigoData, {
+  lateFile: sectigoTok,
+  lateMeta: { authority: "https://timestamp.sectigo.com", tsa_id: "sectigo" },
+}).state, "late"));
 t(() => assert.equal(parseCmsSerial("14044904342208178637"), "C2E986160DA8E9CD"));
 t(() => assert.equal(parseCmsSerial("0xE74EF255B0504FFADBA6DFF7FC8BA315"), "E74EF255B0504FFADBA6DFF7FC8BA315"));
 t(() => assert.equal(parseCmsSerial("255"), "FF"));
@@ -358,7 +377,6 @@ t(() => {
 const tsaSrc = fs.readFileSync("scripts/tsa.mjs", "utf8");
 for (const needle of [
   '"-purpose", "timestampsign"',
-  '"-attime", String(epoch)',
   "genTimeMs(genTime)",
   '"cms", "-verify"',
   '"-nointern"',
@@ -394,4 +412,52 @@ t(() => assert.equal(pinsOk("keys", TSA_AUTHORITIES.find((a) => a.id === "sectig
 const bogusPin = fs.mkdtempSync(path.join(os.tmpdir(), "tsa-bogus-pin-"));
 fs.copyFileSync("keys/freetsa-cacert.pem", path.join(bogusPin, "leaf.pem"));
 t(() => assert.equal(pinsOk(bogusPin, { pins: [{ file: "leaf.pem", sha256: "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF" }] }), false));
+t(() => assert.deepEqual(TSA_AUTHORITIES.find((a) => a.id === "freetsa").pins.map((p) => [p.file, p.sha256]), [
+  ["freetsa-cacert.pem", "A6:37:9E:7C:EC:C0:5F:AA:3C:BF:07:60:13:D7:45:E3:27:BB:BA:A3:8C:0B:9A:F2:24:69:D4:70:1D:18:AA:BC"],
+  ["freetsa-tsa.crt", "32:E8:41:A9:5C:C1:16:41:01:FF:DE:41:29:8E:F2:FC:75:C1:C4:37:2E:F0:95:E8:8A:6B:BD:47:DF:B1:91:FC"],
+]));
+{
+  const tampered = fs.mkdtempSync(path.join(os.tmpdir(), "tsa-freetsa-pin-"));
+  fs.cpSync("keys", tampered, { recursive: true });
+  fs.copyFileSync(path.join(tampered, "freetsa-tsa.crt"), path.join(tampered, "freetsa-cacert.pem"));
+  t(() => assert.equal(verifyToken(text247, good, { keysDir: tampered }), false));
+}
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tsa-attime-"));
+  const run = (args) => execFileSync(args[0], args.slice(1), { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+  const fake = (when, args) => run(["faketime", when, ...args]);
+  fs.writeFileSync(path.join(dir, "ext.cnf"), "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,timeStamping\n");
+  fs.writeFileSync(path.join(dir, "cnf"), `[tsa]
+default_tsa = tsa_config
+[tsa_config]
+serial = serial.txt
+digests = sha256
+signer_digest = sha256
+crypto_device = builtin
+accuracy = secs:1
+ordering = no
+tsa_name = yes
+ess_cert_id_chain = no
+ess_cert_id_alg = sha1
+default_policy = 1.2.3.4.1
+other_policies = 1.2.3.4.1
+`);
+  fs.writeFileSync(path.join(dir, "serial.txt"), "01\n");
+  fs.writeFileSync(path.join(dir, "data.txt"), "attime stub\n");
+  fake("2024-01-01 00:00:00", ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "root.key", "-out", "root.pem", "-days", "4000", "-subj", "/CN=Stub Root"]);
+  fake("2025-01-01 00:00:00", ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "expired.key", "-out", "expired.csr", "-subj", "/CN=expired-leaf"]);
+  fake("2025-01-01 00:00:00", ["openssl", "x509", "-req", "-in", "expired.csr", "-CA", "root.pem", "-CAkey", "root.key", "-CAcreateserial", "-out", "expired.pem", "-extfile", "ext.cnf", "-set_serial", "7", "-days", "365"]);
+  run(["openssl", "ts", "-query", "-data", "data.txt", "-sha256", "-cert", "-out", "q.tsq"]);
+  fake("2025-07-01 00:00:00", ["openssl", "ts", "-reply", "-config", "cnf", "-queryfile", "q.tsq", "-inkey", "expired.key", "-signer", "expired.pem", "-chain", "root.pem", "-out", "expired.tsr"]);
+  fake("2026-06-01 00:00:00", ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "later.key", "-out", "later.csr", "-subj", "/CN=later-leaf"]);
+  fake("2026-06-01 00:00:00", ["openssl", "x509", "-req", "-in", "later.csr", "-CA", "root.pem", "-CAkey", "root.key", "-CAcreateserial", "-out", "later.pem", "-extfile", "ext.cnf", "-set_serial", "8", "-days", "800"]);
+  fake("2025-07-01 00:00:00", ["openssl", "ts", "-reply", "-config", "cnf", "-queryfile", "q.tsq", "-inkey", "later.key", "-signer", "later.pem", "-chain", "root.pem", "-out", "later.tsr"]);
+  const data = fs.readFileSync(path.join(dir, "data.txt"));
+  const auth = (leaf) => ({ id: "stub", authority: "https://stub.example", url: "https://stub.example/tsr", caFile: "root.pem", untrustedFiles: [leaf], pinChain: true });
+  t(() => assert.match(inspectToken(path.join(dir, "expired.tsr")).gen_time, /Jul +1 00:00:00 2025 GMT/));
+  t(() => assert.throws(() => run(["openssl", "ts", "-verify", "-data", "data.txt", "-in", "expired.tsr", "-CAfile", "root.pem", "-untrusted", "expired.pem"])));
+  t(() => assert.equal(verifyToken(data, path.join(dir, "expired.tsr"), { keysDir: dir, authorities: [auth("expired.pem")] }), true));
+  t(() => assert.match(run(["openssl", "x509", "-in", "later.pem", "-noout", "-dates"]).toString(), /notBefore=Jun +1 00:00:00 2026 GMT/));
+  t(() => assert.equal(verifyToken(data, path.join(dir, "later.tsr"), { keysDir: dir, authorities: [auth("later.pem")] }), false));
+}
 console.log(`tsa: ${n} passed`);

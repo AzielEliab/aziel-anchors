@@ -228,8 +228,8 @@ function extractToken(tsrFile, dir) {
 
 // The signer is the cert named by SignerInfo, not any other cert embedded beside it.
 // Untrusted inputs are the pinned intermediates only. Token-embedded extras are not a chain.
-// Validity is checked at the token genTime (-attime), so a leaf that expires later still verifies
-// for a timestamp issued while the chain was valid. A genTime that does not parse is refused.
+// Both `openssl ts -verify` and `openssl verify` pass -attime set to this token's genTime.
+// That instant is the time the TSA wrote into the token, not a clock measured here.
 function signerBound(dir, tsrFile, caFile, untrustedFile, genTime) {
   const { der, certs, ids } = extractToken(tsrFile, dir);
   const signer = locateSigner(certs, ids);
@@ -256,7 +256,9 @@ function verifyAgainst(text, file, auth, keysDir, { queryFile = null } = {}) {
     fs.writeFileSync(data, text);
     const untrusted = bundleUntrusted(dir, keysDir, files);
     const ca = path.join(keysDir, auth.caFile);
-    const args = ["ts", "-verify", "-in", file, "-CAfile", ca, "-untrusted", untrusted];
+    const epoch = Math.floor(genTimeMs(replyInfo.gen_time) / 1000);
+    if (!Number.isFinite(epoch)) return false;
+    const args = ["ts", "-verify", "-in", file, "-CAfile", ca, "-untrusted", untrusted, "-attime", String(epoch)];
     if (queryFile) args.push("-queryfile", queryFile);
     else args.push("-data", data);
     execFileSync("openssl", args, { stdio: "pipe" });
