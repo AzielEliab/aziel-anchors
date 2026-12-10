@@ -1,0 +1,56 @@
+{
+  "248": {
+    "token": "anchors/tsr/late/248.tsr",
+    "gen_time": "Dec 10 07:34:47 2026 GMT",
+    "requested_at": "2026-12-10T07:34:48.064Z",
+    "authority": "https://timestamp.sectigo.com",
+    "tsa_id": "sectigo",
+    "replaces": "anchors/tsr/248.tsr",
+    "reason": "original token was not a granted TSA reply"
+  },
+  "249": {
+    "token": "anchors/tsr/late/249.tsr",
+    "gen_time": "Dec 10 07:34:50 2026 GMT",
+    "requested_at": "2026-12-10T07:34:50.693Z",
+    "authority": "https://timestamp.sectigo.com",
+    "tsa_id": "sectigo",
+    "replaces": null,
+    "reason": "no token was recorded at witness time"
+  },
+  "250": {
+    "token": "anchors/tsr/late/250.tsr",
+    "gen_time": "Dec 10 07:34:53 2026 GMT",
+    "requested_at": "2026-12-10T07:34:54.075Z",
+    "authority": "https://timestamp.sectigo.com",
+    "tsa_id": "sectigo",
+    "replaces": "anchors/tsr/250.tsr",
+    "reason": "original token was not a granted TSA reply"
+  },
+  "251": {
+    "token": "anchors/tsr/late/251.tsr",
+    "gen_time": "Dec 10 07:34:56 2026 GMT",
+    "requested_at": "2026-12-10T07:34:56.702Z",
+    "authority": "https://timestamp.sectigo.com",
+    "tsa_id": "sectigo",
+    "replaces": "anchors/tsr/251.tsr",
+    "reason": "original token was not a granted TSA reply"
+  },
+  "252": {
+    "token": "anchors/tsr/late/252.tsr",
+    "gen_time": "Dec 10 07:34:59 2026 GMT",
+    "requested_at": "2026-12-10T07:35:00.094Z",
+    "authority": "https://timestamp.sectigo.com",
+    "tsa_id": "sectigo",
+    "replaces": null,
+    "reason": "no token was recorded at witness time"
+  },
+  "253": {
+    "token": "anchors/tsr/late/253.tsr",
+    "gen_time": "Dec 10 07:35:02 2026 GMT",
+    "requested_at": "2026-12-10T07:35:02.861Z",
+    "authority": "https://timestamp.sectigo.com",
+    "tsa_id": "sectigo",
+    "replaces": null,
+    "reason": "no token was recorded at witness time"
+  }
+}
