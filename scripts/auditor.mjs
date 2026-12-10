@@ -3,10 +3,9 @@
 // checks that the live runtime still holds every head of the newest statement (append-only),
 // and seals its own chained, signed check receipt in audits/log.jsonl. Never writes the runtime.
 import fs from "node:fs";
-import { execFileSync } from "node:child_process";
+import { LATE_DIR, classifyTsa, readLateIndex, verifyToken } from "./tsa.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, verify, readJsonl, getJson, keyFor } from "./lib.mjs";
-import { evidenceTier, rekorStatus, rollupEvidence, separateVerdicts, tsaStatus, verifyTsaToken } from "./evidence-tier.mjs";
-import { freshnessForAudit, readLastScheduleRecord, SCHEDULE_LOG } from "./witness-freshness.mjs";
+import { freshnessForAudit } from "./witness-freshness.mjs";
 
 const pinnedWitness = fs.readFileSync("keys/witness.pub", "utf8").trim();
 const pinnedAuditor = fs.readFileSync("keys/auditor.pub", "utf8").trim();
@@ -15,9 +14,10 @@ if (pub !== pinnedAuditor) throw new Error("auditor secret does not match keys/a
 
 const anchors = readJsonl("anchors/log.jsonl");
 const findings = [];
-const rowTiers = [];
 let prev = ZERO;
 let tsaOk = 0, rekorOk = 0;
+const tsaLate = [];
+const lateIndex = readLateIndex();
 for (const row of anchors) {
   const text = canonicalize(row.statement);
   const n = row.statement.n;
@@ -25,46 +25,26 @@ for (const row of anchors) {
   if (row.statement.prev_statement_hash !== prev) findings.push({ n, code: "ANCHOR-ORDER-BREAK" });
   const wk = keyFor("witness", n);
   if (row.public_key !== wk || !verify(wk, text, row.sig)) findings.push({ n, code: "ANCHOR-SIG-BAD" });
-  if (row.tsa && row.tsa.token) {
-    try {
-      fs.writeFileSync("/tmp/a.txt", text);
-      execFileSync("openssl", ["ts", "-verify", "-data", "/tmp/a.txt", "-in", row.tsa.token, "-CAfile", "keys/freetsa-cacert.pem", "-untrusted", "keys/freetsa-tsa.crt"], { stdio: "pipe" });
-      tsaOk++;
-    } catch {
-      findings.push({ n, code: "AUDIT-TSA-BAD" });
-    }
-  }
-  let rekorMismatch = false;
-  let rekorUnreachable = false;
+  const lateFile = lateIndex[n] ? `${LATE_DIR}/${n}.tsr` : null;
+  const tsaState = classifyTsa(row, {
+    verify: (t) => verifyToken(text, t),
+    lateVerify: () => Boolean(lateFile && fs.existsSync(lateFile) && verifyToken(text, lateFile)),
+  });
+  if (tsaState === "ok") tsaOk++;
+  else if (tsaState === "late") { tsaOk++; tsaLate.push(n); }
+  else if (tsaState === "bad") findings.push({ n, code: "AUDIT-TSA-BAD" });
+  else if (tsaState === "missing") findings.push({ n, code: "AUDIT-TSA-MISSING" });
   if (row.rekor && row.rekor.uuid) {
     try {
       const j = await getJson(`https://rekor.sigstore.dev/api/v1/log/entries/${row.rekor.uuid}`);
       const entry = j[Object.keys(j)[0]];
       const body = JSON.parse(Buffer.from(entry.body, "base64").toString());
-      if (body.spec.data.hash.value !== sha256(text)) {
-        findings.push({ n, code: "AUDIT-REKOR-MISMATCH" });
-        rekorMismatch = true;
-      } else rekorOk++;
+      if (body.spec.data.hash.value !== sha256(text)) findings.push({ n, code: "AUDIT-REKOR-MISMATCH" });
+      else rekorOk++;
     } catch (err) {
       findings.push({ n, code: "AUDIT-REKOR-UNREACHABLE", detail: String(err.message).slice(0, 80) });
-      rekorUnreachable = true;
     }
   }
-  // Internal consistency here is the witness signature, the statement hash, and the order link.
-  // It is not the TSA/Rekor tier. consistent means those three checks produced no finding.
-  const rowInternal = findings.some((f) => f.n === n && (f.code === "ANCHOR-SIG-BAD" || f.code === "ANCHOR-ORDER-BREAK" || (f.code === "ANCHOR-MISMATCH" && f.what === "statement hash")))
-    ? "inconsistent"
-    : "consistent";
-  const ownPresent = Boolean(row.tsa && row.tsa.token);
-  const ownVerified = ownPresent && verifyTsaToken(text, row.tsa.token);
-  const latePath = `anchors/tsr/late/${n}.tsr`;
-  const lateVerified = !ownVerified && verifyTsaToken(text, latePath);
-  rowTiers.push(evidenceTier({
-    n,
-    internal: rowInternal,
-    tsa: tsaStatus({ ownPresent, ownVerified, lateVerified }),
-    rekor: rekorStatus({ present: Boolean(row.rekor && row.rekor.uuid), mismatch: rekorMismatch, unreachable: rekorUnreachable }),
-  }));
   prev = row.statement_hash;
 }
 // Live append-only check against the runtime (read-only GETs).
@@ -100,12 +80,12 @@ if (latest) {
 }
 const audits = readJsonl("audits/log.jsonl");
 const lastAudit = audits[audits.length - 1];
-const liveConsistent = !findings.some((f) => f.code === "AUDIT-RUNTIME-UNREACHABLE" || (f.code === "ANCHOR-MISMATCH" && f.what !== "statement hash"));
-const evidence = separateVerdicts(rollupEvidence(rowTiers), { liveConsistent });
 const auditedAt = new Date().toISOString();
+const observedAt = latest ? latest.statement.observed_at : null;
+// Age is the newest statement. A run that does not append a statement does not commit a schedule line.
 const witness_freshness = freshnessForAudit({
-  scheduleRecord: readLastScheduleRecord(SCHEDULE_LOG),
-  statementObservedAt: latest ? latest.statement.observed_at : null,
+  scheduleRecord: observedAt ? { run_at: observedAt, statement_observed_at: observedAt, alert: null } : null,
+  statementObservedAt: observedAt,
   now: auditedAt,
 });
 const statement = {
@@ -116,20 +96,11 @@ const statement = {
   witness_entries: anchors.length,
   witness_head: latest ? { n: latest.statement.n, statement_hash: latest.statement_hash } : null,
   tsa_verified: tsaOk,
+  ...(tsaLate.length ? { tsa_late: tsaLate } : {}),
   rekor_verified: rekorOk,
   live_checks: live,
   findings,
   verdict: anchors.length === 0 ? "AUDIT-EMPTY" : findings.length ? "AUDIT-FAIL" : "AUDIT-PASS",
-  // verdict stays the finding aggregate (AUDIT-PASS / AUDIT-FAIL / AUDIT-EMPTY).
-  // corroboration is the external tier and is not copied into verdict.
-  internal_consistency: evidence.internal_consistency,
-  corroboration: evidence.corroboration,
-  evidence_tiers: {
-    spec: evidence.spec,
-    counts: evidence.counts,
-    fully_corroborated: evidence.fully_corroborated,
-    not_fully_corroborated: evidence.not_fully_corroborated,
-  },
   witness_freshness,
   auditor: { repo: "AzielEliab/aziel-anchors", run_id: process.env.GITHUB_RUN_ID || null, key: "keys/auditor.pub" },
 };

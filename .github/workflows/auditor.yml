@@ -33,3 +33,6 @@ jobs:
           git diff --cached --quiet && exit 0
           git commit -m "audit: $(tail -1 audits/log.jsonl | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const r=JSON.parse(s);console.log("n="+r.statement.n+" "+r.statement.verdict)})')"
           git pull --rebase origin main && git push origin HEAD:main
+      - name: Fail the job unless the sealed verdict is AUDIT-PASS
+        # The receipt above is already committed. A non-PASS verdict must not leave a green run.
+        run: node scripts/audit-verdict-gate.mjs

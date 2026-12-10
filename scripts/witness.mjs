@@ -5,10 +5,10 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { readExternalHeads } from "./external-heads.mjs";
 import { buildOf, buildChanged, buildSource, isFlap } from "./build-identity.mjs";
+import { requestToken } from "./tsa.mjs";
 import { assessBuildProvenance, loadCiAttestation, provenanceWarrantsAnchor, withProvenance } from "./build-provenance.mjs";
 import { receiptKeyAlert, lastRecordedKey } from "./receipt-key-guard.mjs";
 import { continuityDecision, DEGRADED_LOG } from "./anchor-continuity.mjs";
-import { appendScheduleRecord, assessWitnessSchedule, readLastScheduleRecord, SCHEDULE_LOG, witnessScheduleRecord } from "./witness-freshness.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, readJsonl, getJson, rekorSubmit } from "./lib.mjs";
 
 const LOG = "anchors/log.jsonl";
@@ -35,7 +35,7 @@ const keyAlert = receiptKeyAlert(lastRecordedKey(log), heads.receipt_key ?? null
 if (keyAlert) {
   const decision = continuityDecision(keyAlert, {
     now: new Date().toISOString(),
-    previousRunAt: (readLastScheduleRecord(SCHEDULE_LOG) || {}).run_at || null,
+    previousRunAt: last ? last.statement.observed_at : null,
     statementObservedAt: last ? last.statement.observed_at : null,
   });
   fs.appendFileSync(DEGRADED_LOG, JSON.stringify(decision.degraded) + "\n");
@@ -66,7 +66,6 @@ if (sameHeads && !sameBuild && isFlap(log, build)) {
 }
 const provenanceNews = provenanceWarrantsAnchor(last && last.statement, build);
 if (sameHeads && sameBuild && !provenanceNews && process.env.FORCE !== "1") {
-  noteSchedule(last.statement.observed_at, last.statement.n);
   console.log("heads and build unchanged since statement", last.statement.n, "- nothing to anchor");
   process.exit(0);
 }
@@ -98,17 +97,13 @@ const sig = sign(key, text);
 
 let tsa = null;
 try {
-  fs.writeFileSync("/tmp/statement.txt", text);
-  execFileSync("openssl", ["ts", "-query", "-data", "/tmp/statement.txt", "-sha256", "-cert", "-out", "/tmp/q.tsq"]);
-  const res = await fetch("https://freetsa.org/tsr", { method: "POST", headers: { "content-type": "application/timestamp-query" }, body: fs.readFileSync("/tmp/q.tsq") });
-  if (!res.ok) throw new Error("freetsa " + res.status);
+  // A token is kept only when freetsa answered Granted and it verifies over these exact bytes (scripts/tsa.mjs).
   const path = `anchors/tsr/${statement.n}.tsr`;
-  fs.writeFileSync(path, Buffer.from(await res.arrayBuffer()));
-  const txt = execFileSync("openssl", ["ts", "-reply", "-in", path, "-text"]).toString();
-  const m = txt.match(/Time stamp: (.+)/);
-  tsa = { authority: "https://freetsa.org", rfc: 3161, token: path, gen_time: m ? m[1].trim() : null };
+  const got = await requestToken(text, path);
+  tsa = { authority: "https://freetsa.org", rfc: 3161, token: path, gen_time: got.gen_time };
 } catch (err) {
-  console.log("TSA skipped:", err.message);
+  // No bad token is written. scripts/tsa-backfill.mjs re-timestamps this statement later.
+  console.log("::warning::TSA skipped:", err.message);
 }
 let rekor = null;
 try {
@@ -118,26 +113,7 @@ try {
 }
 const row = { statement, statement_hash, public_key: pub, sig, tsa, rekor };
 fs.appendFileSync(LOG, JSON.stringify(row) + "\n");
-noteSchedule(statement.observed_at, statement.n);
 console.log(`anchored n=${statement.n} ${statement_hash} chains=${heads.chains.length} tsa=${Boolean(tsa)} rekor=${rekor ? rekor.log_index : null}`);
-
-function noteSchedule(statementObservedAt, statementN) {
-  const now = new Date().toISOString();
-  const previous = readLastScheduleRecord(SCHEDULE_LOG);
-  const previousRunAt = previous && previous.run_at ? previous.run_at : null;
-  const judged = assessWitnessSchedule({ previousRunAt, statementObservedAt, now });
-  appendScheduleRecord(SCHEDULE_LOG, witnessScheduleRecord({
-    previousRunAt,
-    statementObservedAt,
-    statementN,
-    now,
-  }));
-  if (judged.alert) {
-    console.log(`::warning title=${judged.alert}::${judged.alert}: schedule gap ${judged.schedule_gap_ms} ms exceeds ${judged.interval_ms} ms; witness_age_ms=${judged.witness_age_ms}; not a current witness`);
-  } else {
-    console.log(`witness schedule gap ${judged.schedule_gap_ms} ms is within ${judged.interval_ms} ms; witness_age_ms=${judged.witness_age_ms}; statement_state=${judged.statement_state}`);
-  }
-}
 
 function headsOnly(ext) {
   const o = {};

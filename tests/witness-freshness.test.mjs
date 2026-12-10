@@ -165,7 +165,21 @@ t(() => assert.match(auditor, /witness_freshness/));
 t(() => assert.match(auditor, /freshnessForAudit/));
 
 const witness = fs.readFileSync("scripts/witness.mjs", "utf8");
-t(() => assert.match(witness, /appendScheduleRecord/));
-t(() => assert.match(witness, /not a current witness/));
+const witnessYml = fs.readFileSync(".github/workflows/witness.yml", "utf8");
+t(() => assert.doesNotMatch(witness, /appendScheduleRecord|noteSchedule|schedule\.jsonl/));
+t(() => assert.doesNotMatch(witnessYml, /witness schedule:/));
+t(() => assert.match(witnessYml, /git diff --cached --quiet && exit 0/));
+t(() => {
+  const fromStatement = freshnessForAudit({
+    scheduleRecord: { run_at: iso(now - 8.5 * HOUR), statement_observed_at: iso(now - 8.5 * HOUR), alert: null },
+    statementObservedAt: iso(now - 8.5 * HOUR),
+    now,
+    claim: "current",
+  });
+  assert.equal(fromStatement.current_witness, false);
+  assert.equal(fromStatement.alert, WITNESS_STALE);
+  assert.equal(fromStatement.refused_claim, "current");
+  assert.equal(fromStatement.witness_age_ms, 8.5 * HOUR);
+});
 
 console.log(`witness-freshness: ${n} passed`);
