@@ -1,6 +1,6 @@
 // AZRT-ANCHOR-1.0 witness. Runs in GitHub Actions of AzielEliab/aziel-anchors only.
 // Pulls aziel-runtime heads, signs a chained statement with WITNESS_ED25519_PKCS8 (Actions secret),
-// gets an RFC 3161 token from freetsa.org and a Sigstore Rekor entry, appends anchors/log.jsonl.
+// gets an RFC 3161 token from the ordered TSA list (freetsa.org, then https://timestamp.sectigo.com) and a Sigstore Rekor entry, appends anchors/log.jsonl.
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { readExternalHeads } from "./external-heads.mjs";
@@ -90,10 +90,10 @@ const sig = sign(key, text);
 
 let tsa = null;
 try {
-  // A token is kept only when freetsa answered Granted and it verifies over these exact bytes (scripts/tsa.mjs).
-  const path = `anchors/tsr/${statement.n}.tsr`;
-  const got = await requestToken(text, path);
-  tsa = { authority: "https://freetsa.org", rfc: 3161, token: path, gen_time: got.gen_time };
+  // Kept only when one TSA in the ordered list answered Granted and the token verifies over these exact bytes.
+  const tokenPath = `anchors/tsr/${statement.n}.tsr`;
+  const got = await requestToken(text, tokenPath);
+  tsa = { authority: got.authority, tsa_id: got.id, rfc: 3161, token: tokenPath, gen_time: got.gen_time };
 } catch (err) {
   // No bad token is written. scripts/tsa-backfill.mjs re-timestamps this statement later.
   console.log("::warning::TSA skipped:", err.message);
