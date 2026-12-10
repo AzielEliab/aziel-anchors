@@ -1,11 +1,12 @@
 // RFC 3161 handling: a rejected TSA reply is never a token; late tokens heal; audit verdict gate.
 // No network, no secrets. Run: node tests/tsa.test.mjs
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { canonicalize, readJsonl } from "../scripts/lib.mjs";
-import { classifyTsa, inspectToken, parseReplyText, requestToken, verifyToken } from "../scripts/tsa.mjs";
+import { TSA_AUTHORITIES, assessRowTsa, classifyTsa, inspectToken, matchAuthority, parseReplyText, requestToken, verifyToken } from "../scripts/tsa.mjs";
 import { gateVerdict } from "../scripts/audit-verdict-gate.mjs";
 
 let n = 0; const t = (f) => { f(); n++; };
@@ -22,6 +23,8 @@ t(() => assert.match(inspectToken(rejected).status, /Rejected/));
 t(() => assert.equal(inspectToken(good).granted, true));
 t(() => assert.equal(inspectToken("tests/tsa.test.mjs").status, "unparseable"));
 t(() => assert.equal(parseReplyText("Status info:\nStatus: Rejected.\nStatus description: x\n").granted, false));
+t(() => assert.equal(parseReplyText("Status: Granted with mods.\nTime stamp: Dec 10 00:00:00 2026 GMT\n").granted, false));
+t(() => assert.equal(parseReplyText("Status: Granted.\nTime stamp: Dec 10 00:00:00 2026 GMT\n").granted, true));
 t(() => assert.equal(verifyToken(text247, good), true));
 t(() => assert.equal(verifyToken(text247 + " ", good), false));  // different bytes
 t(() => assert.equal(verifyToken(text247, rejected), false));
@@ -70,4 +73,95 @@ t(() => assert.match(gateVerdict(line("AUDIT-FAIL", [{ n: 248, code: "AUDIT-TSA-
 t(() => assert.equal(gateVerdict(line("AUDIT-EMPTY")).ok, false));
 t(() => assert.equal(gateVerdict("not json").ok, false));
 t(() => assert.equal(gateVerdict("{}").ok, false));
+
+// Sectigo fixture: a real Granted reply over tests/fixtures/sectigo-granted-data.bin.
+const sectigoTok = "tests/fixtures/sectigo-granted.tsr";
+const sectigoData = fs.readFileSync("tests/fixtures/sectigo-granted-data.bin");
+const pinsDoc = fs.readFileSync("docs/tsa-pins.md", "utf8");
+t(() => assert.equal(inspectToken(sectigoTok).granted, true));
+t(() => assert.equal(verifyToken(sectigoData, sectigoTok), true));
+t(() => assert.equal(matchAuthority(sectigoData, sectigoTok).id, "sectigo"));
+t(() => assert.equal(matchAuthority(sectigoData, sectigoTok).authority, "https://timestamp.sectigo.com"));
+t(() => assert.equal(matchAuthority(text247, good).id, "freetsa"));
+t(() => assert.equal(verifyToken(sectigoData + " ", sectigoTok), false));
+// Wrong chain: Sectigo token against freetsa pins, and the freetsa token against Sectigo pins.
+t(() => assert.equal(verifyToken(sectigoData, sectigoTok, { authorities: [TSA_AUTHORITIES[0]] }), false));
+t(() => assert.equal(verifyToken(text247, good, { authorities: [TSA_AUTHORITIES[1]] }), false));
+// Embedded certificates can reach USERTrust. A different intermediate must still be refused.
+t(() => assert.equal(verifyToken(sectigoData, sectigoTok, { authorities: [{ id: "wrong", authority: "https://timestamp.sectigo.com", url: "https://timestamp.sectigo.com", caFile: "sectigo-usertrust-rsa-ca.pem", untrustedFiles: ["freetsa-cacert.pem"], pinChain: true }] }), false));
+const swapped = fs.mkdtempSync(path.join(os.tmpdir(), "tsa-keys-"));
+fs.cpSync("keys", swapped, { recursive: true });
+fs.copyFileSync("keys/freetsa-cacert.pem", path.join(swapped, "sectigo-tsa-ca-r41.pem"));
+t(() => assert.equal(verifyToken(sectigoData, sectigoTok, { keysDir: swapped }), false));
+for (const pin of TSA_AUTHORITIES.find((a) => a.id === "sectigo").pins) {
+  t(() => {
+    const fp = execFileSync("openssl", ["x509", "-in", path.join("keys", pin.file), "-noout", "-fingerprint", "-sha256"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+    assert.ok(fp.toUpperCase().includes(pin.sha256));
+    assert.ok(pinsDoc.includes(pin.sha256));
+    assert.ok(pinsDoc.includes(pin.source));
+    assert.ok(pinsDoc.includes(pin.file));
+  });
+}
+t(() => {
+  const a = execFileSync("openssl", ["x509", "-in", "keys/sectigo-tsa-root-r46.pem", "-noout", "-pubkey"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+  const b = execFileSync("openssl", ["x509", "-in", "keys/sectigo-tsa-root-r46-usertrust.pem", "-noout", "-pubkey"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+  assert.equal(a, b);
+});
+
+await ta(async () => {
+  // freetsa answers first when it returns a token that verifies. Sectigo is not called.
+  const seen = [];
+  const got = await requestToken(text247, out, { fetchImpl: async (url) => { seen.push(url); return resp(good)(); }, attempts: 4, sleep: noSleep });
+  assert.deepEqual(seen, ["https://freetsa.org/tsr"]);
+  assert.equal(got.id, "freetsa");
+  assert.equal(got.authority, "https://freetsa.org");
+});
+const out2 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "tsa-t-")), "y.tsr");
+await ta(async () => {
+  // freetsa rejected (the 248 body), then Sectigo Granted. Order is the default list.
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(url);
+    return String(url).includes("freetsa") ? resp(rejected)() : resp(sectigoTok)();
+  };
+  const got = await requestToken(sectigoData, out2, { fetchImpl, attempts: 2, sleep: noSleep });
+  assert.deepEqual(seen, ["https://freetsa.org/tsr", "https://freetsa.org/tsr", "https://timestamp.sectigo.com"]);
+  assert.equal(got.id, "sectigo");
+  assert.equal(got.attempts, 1);
+  assert.equal(verifyToken(sectigoData, out2), true);
+  assert.notEqual(fs.readFileSync(out2).length, fs.readFileSync(rejected).length);
+});
+await ta(async () => {
+  const missed = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "tsa-t-")), "z.tsr");
+  await assert.rejects(() => requestToken(text247, missed, {
+    authorities: [{ ...TSA_AUTHORITIES[0], url: "http://timestamp.sectigo.com" }],
+    fetchImpl: async () => { throw new Error("should not fetch"); },
+    attempts: 1,
+    sleep: noSleep,
+  }), /plain-HTTP/);
+  assert.equal(fs.existsSync(missed), false);
+});
+
+// 248, 250, 251 are rejected freetsa replies. Nothing here marks them passing without a late token that verifies over their bytes.
+for (const badN of [248, 250, 251]) {
+  const row = rows.find((r) => r.statement.n === badN);
+  const text = canonicalize(row.statement);
+  t(() => assert.equal(assessRowTsa(row, text).state, "bad"));
+  t(() => assert.notEqual(assessRowTsa(row, text).state, "ok"));
+  t(() => assert.equal(assessRowTsa(row, text, { lateFile: rejected }).state, "bad"));
+  t(() => assert.equal(assessRowTsa(row, text, { lateFile: sectigoTok }).state, "bad"));
+  t(() => assert.equal(assessRowTsa(row, text, { lateFile: good }).state, "bad"));
+  t(() => assert.equal(verifyToken(text, row.tsa.token), false));
+}
+const bad247 = { statement: row247.statement, tsa: { token: rejected, authority: "https://freetsa.org" } };
+t(() => assert.equal(assessRowTsa(bad247, text247, { lateFile: rejected }).state, "bad"));
+t(() => assert.equal(assessRowTsa(bad247, text247, { lateFile: good }).state, "late"));
+t(() => assert.equal(assessRowTsa(bad247, text247, { lateFile: good }).tsa_id, "freetsa"));
+t(() => {
+  const src = fs.readFileSync("scripts/auditor.mjs", "utf8");
+  assert.match(src, /assessRowTsa/);
+  assert.match(src, /tsa_issuers/);
+  assert.match(src, /AUDIT-TSA-BAD/);
+  assert.match(src, /AUDIT-TSA-MISSING/);
+});
 console.log(`tsa: ${n} passed`);

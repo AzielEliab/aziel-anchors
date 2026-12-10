@@ -1,9 +1,9 @@
 // AZRT-AUDITOR-1.0. A separate job with a separate key (AUDITOR_ED25519_PKCS8).
 // Re-verifies the whole witness log (signatures, order, RFC 3161 tokens, Rekor entries), then
 // checks that the live runtime still holds every head of the newest statement (append-only),
-// and seals its own chained, signed check receipt in audits/log.jsonl. Never writes the runtime.
+// and seals its own chained, tamper-evident check receipt in audits/log.jsonl. Never writes the runtime.
 import fs from "node:fs";
-import { LATE_DIR, classifyTsa, readLateIndex, verifyToken } from "./tsa.mjs";
+import { LATE_DIR, assessRowTsa, readLateIndex } from "./tsa.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, verify, readJsonl, getJson, keyFor } from "./lib.mjs";
 
 const pinnedWitness = fs.readFileSync("keys/witness.pub", "utf8").trim();
@@ -16,6 +16,7 @@ const findings = [];
 let prev = ZERO;
 let tsaOk = 0, rekorOk = 0;
 const tsaLate = [];
+const tsaIssuers = [];
 const lateIndex = readLateIndex();
 for (const row of anchors) {
   const text = canonicalize(row.statement);
@@ -25,14 +26,15 @@ for (const row of anchors) {
   const wk = keyFor("witness", n);
   if (row.public_key !== wk || !verify(wk, text, row.sig)) findings.push({ n, code: "ANCHOR-SIG-BAD" });
   const lateFile = lateIndex[n] ? `${LATE_DIR}/${n}.tsr` : null;
-  const tsaState = classifyTsa(row, {
-    verify: (t) => verifyToken(text, t),
-    lateVerify: () => Boolean(lateFile && fs.existsSync(lateFile) && verifyToken(text, lateFile)),
-  });
-  if (tsaState === "ok") tsaOk++;
-  else if (tsaState === "late") { tsaOk++; tsaLate.push(n); }
-  else if (tsaState === "bad") findings.push({ n, code: "AUDIT-TSA-BAD" });
-  else if (tsaState === "missing") findings.push({ n, code: "AUDIT-TSA-MISSING" });
+  // A late file counts only when it verifies over this statement. 248, 250 and 251 stay
+  // AUDIT-TSA-BAD while their saved replies are rejected and no late token verifies.
+  const assessed = assessRowTsa(row, text, { lateFile });
+  if (assessed.state === "ok" || assessed.state === "late") {
+    tsaOk++;
+    tsaIssuers.push({ n, authority: assessed.authority, tsa_id: assessed.tsa_id, late: assessed.state === "late" });
+    if (assessed.state === "late") tsaLate.push(n);
+  } else if (assessed.state === "bad") findings.push({ n, code: "AUDIT-TSA-BAD" });
+  else if (assessed.state === "missing") findings.push({ n, code: "AUDIT-TSA-MISSING" });
   if (row.rekor && row.rekor.uuid) {
     try {
       const j = await getJson(`https://rekor.sigstore.dev/api/v1/log/entries/${row.rekor.uuid}`);
@@ -87,6 +89,7 @@ const statement = {
   witness_entries: anchors.length,
   witness_head: latest ? { n: latest.statement.n, statement_hash: latest.statement_hash } : null,
   tsa_verified: tsaOk,
+  tsa_issuers: tsaIssuers,
   ...(tsaLate.length ? { tsa_late: tsaLate } : {}),
   rekor_verified: rekorOk,
   live_checks: live,
@@ -96,4 +99,6 @@ const statement = {
 };
 const text = canonicalize(statement);
 fs.appendFileSync("audits/log.jsonl", JSON.stringify({ statement, statement_hash: sha256(text), public_key: pub, sig: sign(key, text) }) + "\n");
-console.log(statement.verdict, JSON.stringify(findings).slice(0, 400));
+const issuerCounts = {};
+for (const item of tsaIssuers) issuerCounts[item.tsa_id] = (issuerCounts[item.tsa_id] || 0) + 1;
+console.log(statement.verdict, "tsa_issuers", JSON.stringify(issuerCounts), JSON.stringify(findings).slice(0, 400));
