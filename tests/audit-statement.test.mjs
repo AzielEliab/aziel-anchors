@@ -1,74 +1,191 @@
-// Witness freshness is part of the sealed audit statement. A stale witness is not AUDIT-PASS.
-// No network. Run: node tests/audit-statement.test.mjs
+// Runs scripts/auditor.mjs in a temp dir. Fetch is stubbed. No TSA endpoint is contacted.
+// Run: node tests/audit-statement.test.mjs
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { gateVerdict } from "../scripts/audit-verdict-gate.mjs";
+import { ZERO, canonicalize, sha256, sign } from "../scripts/lib.mjs";
 import { sealedWitnessFields } from "../scripts/audit-statement.mjs";
 
-globalThis.fetch = async (url) => {
-  throw new Error("refused network " + url);
-};
+const repo = fileURLToPath(new URL("..", import.meta.url));
+const auditorPath = path.join(repo, "scripts", "auditor.mjs");
+const stubPath = path.join(repo, "tests", "fixtures", "refuse-network.mjs");
+const NOW = "2026-12-10T12:00:00.000Z";
+const nowMs = Date.parse(NOW);
+
+function ed25519() {
+  const { privateKey } = crypto.generateKeyPairSync("ed25519");
+  const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" }).toString("base64");
+  const pub = crypto.createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(12).toString("base64url");
+  return { privateKey, pkcs8, pub };
+}
+
+const witness = ed25519();
+const auditorKey = ed25519();
+
+function statementAt(observed) {
+  return {
+    spec: "AZRT-ANCHOR-1.0",
+    n: 1,
+    prev_statement_hash: ZERO,
+    observed_at: observed,
+    heads: { chains: [], stores: {} },
+  };
+}
+
+function signedRow(statement, { breakHash = false } = {}) {
+  const text = canonicalize(statement);
+  return {
+    statement,
+    statement_hash: breakHash ? "0".repeat(64) : sha256(text),
+    public_key: witness.pub,
+    sig: sign(witness.privateKey, text),
+  };
+}
+
+function prepare(row) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "audit-run-"));
+  fs.mkdirSync(path.join(dir, "keys"));
+  fs.mkdirSync(path.join(dir, "anchors"));
+  fs.mkdirSync(path.join(dir, "audits"));
+  fs.writeFileSync(path.join(dir, "keys", "witness.pub"), witness.pub);
+  fs.writeFileSync(path.join(dir, "keys", "auditor.pub"), auditorKey.pub);
+  if (row) fs.writeFileSync(path.join(dir, "anchors", "log.jsonl"), JSON.stringify(row) + "\n");
+  return dir;
+}
+
+function runAuditor(dir) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--import", stubPath, auditorPath], {
+      cwd: dir,
+      env: { ...process.env, AUDITOR_NOW: NOW, AUDITOR_ED25519_PKCS8: auditorKey.pkcs8 },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { err += chunk; });
+    child.on("close", (code) => {
+      if (code !== 0) reject(new Error(`auditor exit ${code}\n${err}\n${out}`));
+      else {
+        const line = fs.readFileSync(path.join(dir, "audits", "log.jsonl"), "utf8").trim().split("\n").pop();
+        resolve(JSON.parse(line).statement);
+      }
+    });
+  });
+}
 
 let n = 0;
-const t = (fn) => { fn(); n++; };
-const now = Date.parse("2026-12-10T12:00:00.000Z");
-const iso = (ms) => new Date(ms).toISOString();
+const t = async (fn) => { await fn(); n++; };
 
-t(() => {
-  const observed = iso(now - 60 * 1000);
-  const sealed = sealedWitnessFields({
-    latest: { statement: { n: 253, observed_at: observed, statement_hash: "ab" } },
-    findings: [],
-    anchorCount: 253,
-    now,
-  });
-  assert.ok(sealed.witness_freshness, "witness_freshness is on the sealed statement");
-  assert.equal(sealed.witness_freshness.witness_age_ms, 60 * 1000);
-  assert.equal(sealed.witness_freshness.current_witness, true);
-  assert.equal(sealed.verdict, "AUDIT-PASS");
+await t(async () => {
+  const dir = prepare(signedRow(statementAt("2026-12-10T11:59:00.000Z")));
+  const statement = await runAuditor(dir);
+  assert.equal(statement.verdict, "AUDIT-PASS");
+  assert.equal(statement.witness_freshness.current_witness, true);
+  assert.equal(statement.witness_freshness.alert, null);
+  assert.equal(statement.witness_head.n, 1);
+  assert.equal(statement.witness_entries, 1);
+  assert.deepEqual(statement.findings, []);
+  assert.equal(statement.audited_at, NOW);
+  assert.equal(statement.witness_freshness.witness_age_ms, 60 * 1000);
 });
 
-t(() => {
-  const sealed = sealedWitnessFields({
-    latest: { statement: { n: 1 } },
-    findings: [],
-    anchorCount: 1,
-    now,
-  });
-  assert.equal(sealed.witness_freshness.witness_age_ms, null);
-  assert.equal(sealed.witness_freshness.current_witness, false);
-  assert.equal(sealed.verdict, "AUDIT-DEGRADED");
+await t(async () => {
+  const dir = prepare(signedRow(statementAt("2026-12-10T11:44:00.000Z")));
+  const statement = await runAuditor(dir);
+  assert.equal(statement.verdict, "AUDIT-DEGRADED");
+  assert.equal(statement.witness_freshness.alert, "WITNESS-STALE");
+  assert.equal(statement.witness_freshness.current_witness, false);
+  assert.equal(statement.witness_head.n, 1);
+  assert.equal(statement.witness_entries, 1);
+  assert.deepEqual(statement.findings, []);
+  assert.equal(statement.audited_at, NOW);
+  assert.equal(gateVerdict(JSON.stringify({ statement })).ok, false);
+  assert.match(gateVerdict(JSON.stringify({ statement })).message, /WITNESS-STALE/);
+  assert.doesNotMatch(gateVerdict(JSON.stringify({ statement })).message, /no findings listed/);
 });
 
-t(() => {
-  const sealed = sealedWitnessFields({
-    latest: { statement: { n: 253, observed_at: iso(now - 8.5 * 60 * 60 * 1000) } },
-    findings: [],
-    anchorCount: 253,
-    now,
-  });
-  assert.notEqual(sealed.verdict, "AUDIT-PASS");
-  assert.equal(sealed.verdict, "AUDIT-DEGRADED");
-  assert.equal(sealed.witness_freshness.alert, "WITNESS-STALE");
-  assert.equal(sealed.witness_freshness.current_witness, false);
-  assert.equal(gateVerdict(JSON.stringify({ statement: { n: 9, verdict: sealed.verdict, findings: [] } })).ok, false);
+await t(async () => {
+  const dir = prepare(signedRow(statementAt("2026-12-10T12:02:01.000Z")));
+  const statement = await runAuditor(dir);
+  assert.equal(statement.verdict, "AUDIT-DEGRADED");
+  assert.equal(statement.witness_freshness.alert, "WITNESS-STALE");
+  assert.equal(statement.witness_freshness.current_witness, false);
+  assert.ok(statement.witness_freshness.witness_age_ms < -120 * 1000);
+  assert.equal(statement.witness_head.n, 1);
+  assert.equal(statement.findings.length, 0);
+  assert.equal(statement.audited_at, NOW);
 });
 
-t(() => {
-  const sealed = sealedWitnessFields({
-    latest: { statement: { n: 253, observed_at: iso(now - 60 * 1000) } },
-    findings: [{ n: 248, code: "AUDIT-TSA-BAD" }],
-    anchorCount: 253,
-    now,
-  });
-  assert.equal(sealed.verdict, "AUDIT-FAIL");
+await t(async () => {
+  const dir = prepare(signedRow(statementAt("2026-12-10T11:59:00.000Z"), { breakHash: true }));
+  const statement = await runAuditor(dir);
+  assert.equal(statement.verdict, "AUDIT-FAIL");
+  assert.equal(statement.findings[0].code, "ANCHOR-MISMATCH");
+  assert.equal(statement.witness_head.n, 1);
+  assert.equal(statement.witness_entries, 1);
+  assert.equal(statement.audited_at, NOW);
 });
 
-const src = fs.readFileSync("scripts/auditor.mjs", "utf8");
-const seal = src.slice(src.indexOf("const statement = {"), src.indexOf("const text = canonicalize(statement)"));
-t(() => assert.match(seal, /witness_freshness:\s*sealed\.witness_freshness/));
-t(() => assert.match(seal, /verdict:\s*sealed\.verdict/));
-t(() => assert.match(src, /sealedWitnessFields\(/));
-t(() => assert.doesNotMatch(fs.readFileSync("scripts/audit-statement.mjs", "utf8"), /const observedAt = null/));
+await t(async () => {
+  const dir = prepare(null);
+  const statement = await runAuditor(dir);
+  assert.equal(statement.verdict, "AUDIT-EMPTY");
+  assert.equal(statement.witness_entries, 0);
+  assert.equal(statement.witness_head, null);
+  assert.deepEqual(statement.findings, []);
+  assert.equal(statement.audited_at, NOW);
+});
+
+const sourcePath = auditorPath;
+const original = fs.readFileSync(sourcePath, "utf8");
+const mutants = [
+  ["now: latest.statement.observed_at", "now: process.env.AUDITOR_NOW || new Date().toISOString()", "now: latest.statement.observed_at", async () => {
+    const dir = prepare(signedRow(statementAt("2026-12-10T11:44:00.000Z")));
+    const statement = await runAuditor(dir);
+    assert.notEqual(statement.verdict, "AUDIT-DEGRADED");
+  }],
+  ["latest: null", "  latest,\n", "  latest: null,\n", async () => {
+    const dir = prepare(signedRow(statementAt("2026-12-10T11:59:00.000Z")));
+    const statement = await runAuditor(dir);
+    assert.notEqual(statement.verdict, "AUDIT-PASS");
+  }],
+  ["findings: []", "  findings,\n", "  findings: [],\n", async () => {
+    const dir = prepare(signedRow(statementAt("2026-12-10T11:59:00.000Z"), { breakHash: true }));
+    const statement = await runAuditor(dir);
+    assert.notEqual(statement.verdict, "AUDIT-FAIL");
+  }],
+  ["anchorCount: 1", "anchorCount: anchors.length,", "anchorCount: 1,", async () => {
+    const dir = prepare(null);
+    const statement = await runAuditor(dir);
+    assert.notEqual(statement.verdict, "AUDIT-EMPTY");
+    assert.equal(statement.witness_entries, 1);
+  }],
+  ["fixed audited_at", "audited_at: sealed.audited_at,", "audited_at: \"2020-01-01T00:00:00.000Z\",", async () => {
+    const dir = prepare(signedRow(statementAt("2026-12-10T11:59:00.000Z")));
+    const statement = await runAuditor(dir);
+    assert.notEqual(statement.audited_at, NOW);
+  }],
+];
+
+for (const [label, from, to, check] of mutants) {
+  await t(async () => {
+    assert.ok(original.includes(from), label);
+    fs.writeFileSync(sourcePath, original.replace(from, to));
+    try {
+      await check();
+    } finally {
+      fs.writeFileSync(sourcePath, original);
+    }
+  });
+}
+
+assert.equal(fs.readFileSync(sourcePath, "utf8"), original);
+assert.equal(nowMs, Date.parse(NOW));
 
 console.log(`audit-statement: ${n} passed`);

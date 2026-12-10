@@ -4,11 +4,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { sealedWitnessFields } from "../scripts/audit-statement.mjs";
 import {
   WITNESS_FUTURE_SKEW_MS,
   WITNESS_INTERVAL_MS,
   WITNESS_STALE,
   assessWitnessSchedule,
+  parseTime,
   appendScheduleRecord,
   evaluateRecordedRun,
   freshnessForAudit,
@@ -226,5 +228,24 @@ t(() => {
   assert.equal(fromStatement.refused_claim, "current");
   assert.equal(fromStatement.witness_age_ms, 8.5 * HOUR);
 });
+
+const clock = iso(now);
+for (const bad of ["not-a-timestamp", "2026-13-45", NaN, {}, [], true, "2026-12-10", "2026-12-10T12:00:00", "2026-02-31T00:00:00.000Z"]) {
+  t(() => {
+    assert.equal(parseTime(bad), null);
+    const sealed = sealedWitnessFields({
+      latest: { statement: { n: 1, observed_at: bad } },
+      findings: [],
+      anchorCount: 1,
+      now: clock,
+    });
+    assert.equal(sealed.verdict, "AUDIT-DEGRADED");
+    assert.equal(sealed.witness_freshness.alert, "WITNESS-STALE");
+    assert.equal(sealed.witness_freshness.current_witness, false);
+    assert.equal(Object.is(sealed.witness_freshness.witness_age_ms, null) || sealed.witness_freshness.schedule_gap_ms == null, true);
+  });
+}
+t(() => assert.equal(parseTime("2026-12-10T12:00:00.000Z"), Date.parse("2026-12-10T12:00:00.000Z")));
+t(() => assert.equal(parseTime("2026-12-10T07:00:00.000-05:00"), Date.parse("2026-12-10T07:00:00.000-05:00")));
 
 console.log(`witness-freshness: ${n} passed`);

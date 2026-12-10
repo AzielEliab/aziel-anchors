@@ -87,14 +87,14 @@ const sealed = sealedWitnessFields({
   latest,
   findings,
   anchorCount: anchors.length,
-  now: new Date().toISOString(),
+  now: process.env.AUDITOR_NOW || new Date().toISOString(),
 });
 const statement = {
   spec: "AZRT-AUDITOR-1.0",
   n: audits.length + 1,
   prev_audit_hash: lastAudit ? lastAudit.statement_hash : ZERO,
   audited_at: sealed.audited_at,
-  witness_entries: anchors.length,
+  witness_entries: sealed.anchorCount,
   witness_head: latest ? { n: latest.statement.n, statement_hash: latest.statement_hash } : null,
   tsa_verified: tsaOk,
   tsa_issuers: tsaIssuers,

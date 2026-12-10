@@ -10,8 +10,10 @@ export function gateVerdict(lastLine) {
   const s = r && r.statement;
   if (!s || !s.verdict) return { ok: false, message: "audits/log.jsonl: last line has no verdict" };
   if (s.verdict === "AUDIT-PASS") return { ok: true, message: `audit n=${s.n} AUDIT-PASS` };
-  const codes = [...new Set((s.findings || []).map((f) => `${f.code}${f.n ? "@" + f.n : ""}`))].join(", ");
-  return { ok: false, message: `audit n=${s.n} ${s.verdict}: ${codes || "no findings listed"}` };
+  const codes = [...new Set((s.findings || []).map((f) => `${f.code}${f.n ? "@" + f.n : ""}`))];
+  if (s.witness_freshness && s.witness_freshness.alert) codes.push(s.witness_freshness.alert);
+  const listed = codes.join(", ");
+  return { ok: false, message: `audit n=${s.n} ${s.verdict}: ${listed || "no findings listed"}` };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

@@ -21,7 +21,8 @@ export function auditVerdict({ anchorCount = 0, findings = [], witness_freshness
  * `observed_at` is taken from the newest witness statement. A forced null drops the age.
  */
 export function sealedWitnessFields({ latest, findings = [], anchorCount = 0, now } = {}) {
-  const auditedAt = typeof now === "number" ? new Date(now).toISOString() : now;
+  if (typeof now !== "string") throw new Error("audit clock must be an ISO timestamp");
+  const auditedAt = now;
   const observedAt = observedAtOf(latest);
   const witness_freshness = freshnessForAudit({
     scheduleRecord: observedAt ? { run_at: observedAt, statement_observed_at: observedAt, alert: null } : null,
@@ -30,6 +31,7 @@ export function sealedWitnessFields({ latest, findings = [], anchorCount = 0, no
   });
   return {
     audited_at: auditedAt,
+    anchorCount,
     witness_freshness,
     verdict: auditVerdict({ anchorCount, findings, witness_freshness }),
   };

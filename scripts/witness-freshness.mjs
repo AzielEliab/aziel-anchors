@@ -10,10 +10,34 @@ export const WITNESS_FUTURE_SKEW_MS = 2 * 60 * 1000;
 export const WITNESS_STALE = "WITNESS-STALE";
 export const SCHEDULE_LOG = "anchors/schedule.jsonl";
 
-function parseTime(value) {
+const ISO_OFFSET = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/;
+
+function wallMatches(value, ms) {
+  const m = ISO_OFFSET.exec(value);
+  if (!m) return false;
+  const offset = m[8];
+  let offMin = 0;
+  if (offset !== "Z") {
+    const sign = offset.startsWith("-") ? -1 : 1;
+    offMin = sign * (Number(offset.slice(1, 3)) * 60 + Number(offset.slice(4, 6)));
+  }
+  const wall = new Date(ms + offMin * 60 * 1000);
+  const frac = (m[7] ? m[7].slice(1) : "000").padEnd(3, "0");
+  return wall.getUTCFullYear() === Number(m[1])
+    && wall.getUTCMonth() + 1 === Number(m[2])
+    && wall.getUTCDate() === Number(m[3])
+    && wall.getUTCHours() === Number(m[4])
+    && wall.getUTCMinutes() === Number(m[5])
+    && wall.getUTCSeconds() === Number(m[6])
+    && String(wall.getUTCMilliseconds()).padStart(3, "0") === frac;
+}
+
+/** A finite number is an instant. A string counts only as ISO 8601 with an explicit offset. */
+export function parseTime(value) {
   if (value == null || value === "") return null;
-  const ms = typeof value === "number" ? value : Date.parse(value);
-  return Number.isFinite(ms) ? ms : null;
+  const iso = typeof value === "string" && ISO_OFFSET.test(value);
+  const ms = typeof value === "number" ? value : iso ? Date.parse(value) : Number.NaN;
+  return Number.isFinite(ms) && (typeof value !== "string" || wallMatches(value, ms)) ? ms : null;
 }
 
 function toIso(value) {
