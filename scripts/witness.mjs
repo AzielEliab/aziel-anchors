@@ -7,6 +7,8 @@ import { readExternalHeads } from "./external-heads.mjs";
 import { buildOf, buildChanged, buildSource, isFlap } from "./build-identity.mjs";
 import { assessBuildProvenance, loadCiAttestation, provenanceWarrantsAnchor, withProvenance } from "./build-provenance.mjs";
 import { receiptKeyAlert, lastRecordedKey } from "./receipt-key-guard.mjs";
+import { continuityDecision, DEGRADED_LOG } from "./anchor-continuity.mjs";
+import { appendScheduleRecord, assessWitnessSchedule, readLastScheduleRecord, SCHEDULE_LOG, witnessScheduleRecord } from "./witness-freshness.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, readJsonl, getJson, rekorSubmit } from "./lib.mjs";
 
 const LOG = "anchors/log.jsonl";
@@ -31,7 +33,13 @@ for (const name of ["aznews", "4dmap"]) {
 // key being retired, or was dropped. Compared against the newest key recorded in the log, not only the last row.
 const keyAlert = receiptKeyAlert(lastRecordedKey(log), heads.receipt_key ?? null);
 if (keyAlert) {
-  console.error(`::error::${keyAlert.code}: receipt key ${keyAlert.from} -> ${keyAlert.to}`);
+  const decision = continuityDecision(keyAlert, {
+    now: new Date().toISOString(),
+    previousRunAt: (readLastScheduleRecord(SCHEDULE_LOG) || {}).run_at || null,
+    statementObservedAt: last ? last.statement.observed_at : null,
+  });
+  fs.appendFileSync(DEGRADED_LOG, JSON.stringify(decision.degraded) + "\n");
+  console.error(`::error::${keyAlert.code}: receipt key ${keyAlert.from} -> ${keyAlert.to}; anchoring halted; outage recorded in ${DEGRADED_LOG}`);
   throw new Error(keyAlert.code);
 }
 // EXTERNAL-HEADS-1.0: godlock.uk ledger head and corpus receipt tip, read from their own endpoints.
@@ -58,6 +66,7 @@ if (sameHeads && !sameBuild && isFlap(log, build)) {
 }
 const provenanceNews = provenanceWarrantsAnchor(last && last.statement, build);
 if (sameHeads && sameBuild && !provenanceNews && process.env.FORCE !== "1") {
+  noteSchedule(last.statement.observed_at, last.statement.n);
   console.log("heads and build unchanged since statement", last.statement.n, "- nothing to anchor");
   process.exit(0);
 }
@@ -109,7 +118,26 @@ try {
 }
 const row = { statement, statement_hash, public_key: pub, sig, tsa, rekor };
 fs.appendFileSync(LOG, JSON.stringify(row) + "\n");
+noteSchedule(statement.observed_at, statement.n);
 console.log(`anchored n=${statement.n} ${statement_hash} chains=${heads.chains.length} tsa=${Boolean(tsa)} rekor=${rekor ? rekor.log_index : null}`);
+
+function noteSchedule(statementObservedAt, statementN) {
+  const now = new Date().toISOString();
+  const previous = readLastScheduleRecord(SCHEDULE_LOG);
+  const previousRunAt = previous && previous.run_at ? previous.run_at : null;
+  const judged = assessWitnessSchedule({ previousRunAt, statementObservedAt, now });
+  appendScheduleRecord(SCHEDULE_LOG, witnessScheduleRecord({
+    previousRunAt,
+    statementObservedAt,
+    statementN,
+    now,
+  }));
+  if (judged.alert) {
+    console.log(`::warning title=${judged.alert}::${judged.alert}: schedule gap ${judged.schedule_gap_ms} ms exceeds ${judged.interval_ms} ms; witness_age_ms=${judged.witness_age_ms}; not a current witness`);
+  } else {
+    console.log(`witness schedule gap ${judged.schedule_gap_ms} ms is within ${judged.interval_ms} ms; witness_age_ms=${judged.witness_age_ms}; statement_state=${judged.statement_state}`);
+  }
+}
 
 function headsOnly(ext) {
   const o = {};
