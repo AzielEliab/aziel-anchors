@@ -12,6 +12,8 @@ import { execFileSync } from "node:child_process";
 
 export const TSA_URL = "https://freetsa.org/tsr";
 export const TSA_MISSING_GRACE_MS = 24 * 3600 * 1000;
+/** Clock skew allowed when genTime is earlier than observed_at. Both paths use this floor. */
+export const TSA_GEN_TIME_SKEW_MS = 5 * 60 * 1000;
 
 // Pins fetched from Sectigo's published CRT repository. Fingerprints and source URLs: docs/tsa-pins.md.
 // The root file (issuer equals subject) and the USERTrust cross-certificate share a public key.
@@ -28,8 +30,14 @@ export const TSA_AUTHORITIES = [
     id: "freetsa",
     authority: "https://freetsa.org",
     url: "https://freetsa.org/tsr",
+    // These two files are already in keys/. Signer binding uses them; no new pins are created.
     caFile: "freetsa-cacert.pem",
     untrustedFiles: ["freetsa-tsa.crt"],
+    pinChain: true,
+    pins: [
+      { file: "freetsa-cacert.pem", sha256: "A6:37:9E:7C:EC:C0:5F:AA:3C:BF:07:60:13:D7:45:E3:27:BB:BA:A3:8C:0B:9A:F2:24:69:D4:70:1D:18:AA:BC" },
+      { file: "freetsa-tsa.crt", sha256: "32:E8:41:A9:5C:C1:16:41:01:FF:DE:41:29:8E:F2:FC:75:C1:C4:37:2E:F0:95:E8:8A:6B:BD:47:DF:B1:91:FC" },
+    ],
   },
   {
     id: "sectigo",
@@ -78,7 +86,7 @@ function pubkey(file) {
   return execFileSync("openssl", ["x509", "-in", file, "-noout", "-pubkey"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
 }
 
-function pinsOk(keysDir, auth) {
+export function pinsOk(keysDir, auth) {
   for (const pin of auth.pins || []) {
     if (fingerprintSha256(path.join(keysDir, pin.file)) !== pin.sha256) return false;
   }
@@ -128,14 +136,26 @@ function imprintOk(text, replyText) {
   return digest.equals(parsed.imprint);
 }
 
-function normSerial(value) {
-  return String(value || "").replace(/^0x/i, "").replace(/^0+/, "").toUpperCase() || "0";
+/**
+ * Canonical certificate serial (uppercase hex, no leading zeros).
+ * OpenSSL cms -print writes a 0x hex form or a decimal integer. A decimal value is not hex.
+ */
+export function parseCmsSerial(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  let hex;
+  if (/^0x/i.test(text)) hex = text.slice(2);
+  else if (/[a-f]/i.test(text)) hex = text;
+  else if (/^[0-9]+$/.test(text)) hex = BigInt(text).toString(16);
+  else return "";
+  if (!/^[0-9a-f]+$/i.test(hex)) return "";
+  return hex.replace(/^0+/i, "").toUpperCase() || "0";
 }
 
 function certSerial(file) {
   const out = execFileSync("openssl", ["x509", "-in", file, "-noout", "-serial"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
   const m = /serial=([0-9A-Fa-f]+)/i.exec(out);
-  return m ? normSerial(m[1]) : "";
+  return m ? parseCmsSerial("0x" + m[1]) : "";
 }
 
 function certSha1(file) {
@@ -160,7 +180,7 @@ function certIsCa(file) {
   return /CA:TRUE/.test(text);
 }
 
-function certHasTimeStampingEku(file) {
+export function certHasTimeStampingEku(file) {
   try {
     const text = execFileSync("openssl", ["x509", "-in", file, "-noout", "-ext", "extendedKeyUsage"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
     return /Time Stamping/.test(text) || /1\.3\.6\.1\.5\.5\.7\.3\.8/.test(text);
@@ -169,19 +189,19 @@ function certHasTimeStampingEku(file) {
   }
 }
 
-function signerIds(cmsText) {
+export function signerIds(cmsText) {
   const sid = cmsText.split("signerInfos:")[1] || "";
-  const serialM = /issuerAndSerialNumber:[\s\S]*?serialNumber:\s*(?:0x)?([0-9A-Fa-f]+)/.exec(sid);
+  const serialM = /issuerAndSerialNumber:[\s\S]*?serialNumber:\s*(0x[0-9A-Fa-f]+|[0-9]+)/i.exec(sid);
   const essAt = sid.search(/id-smime-aa-signingCertificate/);
   let ess = "";
   if (essAt >= 0) {
     const dumps = [...sid.slice(essAt, essAt + 800).matchAll(/\[HEX DUMP\]:([0-9A-Fa-f]+)/g)].map((m) => m[1].toUpperCase());
     ess = dumps.find((h) => h.length === 40 || h.length === 64) || "";
   }
-  return { serial: serialM ? normSerial(serialM[1]) : "", ess };
+  return { serial: serialM ? parseCmsSerial(serialM[1]) : "", ess };
 }
 
-function locateSigner(certs, ids) {
+export function locateSigner(certs, ids) {
   if (!ids.serial && !ids.ess) return null;
   const hits = certs.filter((file) => {
     if (ids.serial && certSerial(file) !== ids.serial) return false;
@@ -208,13 +228,17 @@ function extractToken(tsrFile, dir) {
 
 // The signer is the cert named by SignerInfo, not any other cert embedded beside it.
 // Untrusted inputs are the pinned intermediates only. Token-embedded extras are not a chain.
-function signerBound(dir, tsrFile, caFile, untrustedFile) {
+// Validity is checked at the token genTime (-attime), so a leaf that expires later still verifies
+// for a timestamp issued while the chain was valid. A genTime that does not parse is refused.
+function signerBound(dir, tsrFile, caFile, untrustedFile, genTime) {
   const { der, certs, ids } = extractToken(tsrFile, dir);
   const signer = locateSigner(certs, ids);
   if (!signer) return false;
   if (certIsCa(signer)) return false;
   if (!certHasTimeStampingEku(signer)) return false;
-  execFileSync("openssl", ["verify", "-purpose", "timestampsign", "-no-CAfile", "-no-CApath", "-no-CAstore", "-CAfile", caFile, "-untrusted", untrustedFile, signer], { stdio: "pipe" });
+  const epoch = Math.floor(genTimeMs(genTime) / 1000);
+  if (!Number.isFinite(epoch)) return false;
+  execFileSync("openssl", ["verify", "-purpose", "timestampsign", "-attime", String(epoch), "-no-CAfile", "-no-CApath", "-no-CAstore", "-CAfile", caFile, "-untrusted", untrustedFile, signer], { stdio: "pipe" });
   execFileSync("openssl", ["cms", "-verify", "-inform", "DER", "-in", der, "-nointern", "-noverify", "-certfile", signer, "-out", path.join(dir, "content.bin")], { stdio: "pipe" });
   return true;
 }
@@ -226,6 +250,7 @@ function verifyAgainst(text, file, auth, keysDir, { queryFile = null } = {}) {
   try {
     if (!pinsOk(keysDir, auth)) return false;
     const replyText = execFileSync("openssl", ["ts", "-reply", "-in", file, "-text"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+    const replyInfo = parseReplyText(replyText);
     if (!imprintOk(text, replyText)) return false;
     const data = path.join(dir, "data.txt");
     fs.writeFileSync(data, text);
@@ -235,7 +260,7 @@ function verifyAgainst(text, file, auth, keysDir, { queryFile = null } = {}) {
     if (queryFile) args.push("-queryfile", queryFile);
     else args.push("-data", data);
     execFileSync("openssl", args, { stdio: "pipe" });
-    if (auth.pinChain && !signerBound(dir, file, ca, untrusted)) return false;
+    if (auth.pinChain && !signerBound(dir, file, ca, untrusted, replyInfo.gen_time)) return false;
     return true;
   } catch {
     return false;
@@ -341,16 +366,31 @@ export function genTimeMs(genTime) {
   return Date.parse(String(genTime).replace(/\s+/g, " ").replace(/GMT$/, "UTC"));
 }
 
-/** Primary-path tokens only. A genTime after observed_at + grace is not witness-time evidence. */
-export function primaryGenTimeOk(observedAt, genTime, graceMs = TSA_MISSING_GRACE_MS) {
+/**
+ * genTime must be at least observed_at minus skew. When graceMs is finite, it must also be no later
+ * than observed_at plus that grace (the primary path). A non-finite time is refused.
+ */
+export function genTimeOk(observedAt, genTime, { skewMs = TSA_GEN_TIME_SKEW_MS, graceMs = Infinity } = {}) {
   const at = Date.parse(observedAt);
   const gt = genTimeMs(genTime);
   if (!Number.isFinite(at) || !Number.isFinite(gt)) return false;
-  return gt <= at + graceMs;
+  if (gt < at - skewMs) return false;
+  if (Number.isFinite(graceMs) && gt > at + graceMs) return false;
+  return true;
 }
 
-function claimsAgree(claimed, verified) {
+/** Primary path: not before observed_at minus skew, and not after observed_at plus the grace. */
+export function primaryGenTimeOk(observedAt, genTime, graceMs = TSA_MISSING_GRACE_MS, skewMs = TSA_GEN_TIME_SKEW_MS) {
+  return genTimeOk(observedAt, genTime, { skewMs, graceMs });
+}
+
+export function claimsAgree(claimed, verified, { requireBoth = false } = {}) {
   if (!verified) return false;
+  if (requireBoth) {
+    if (!claimed || typeof claimed.authority !== "string" || claimed.authority === "") return false;
+    if (typeof claimed.tsa_id !== "string" || claimed.tsa_id === "") return false;
+    return claimed.authority === verified.authority && claimed.tsa_id === verified.id;
+  }
   if (!claimed) return true;
   if (claimed.authority != null && claimed.authority !== verified.authority) return false;
   if (claimed.tsa_id != null && claimed.tsa_id !== verified.id) return false;
@@ -361,14 +401,16 @@ function claimsAgree(claimed, verified) {
  * Same classification the auditor uses. A late file counts only when it verifies over `text`.
  * 248, 250 and 251 stay "bad" until that happens; a rejected reply in the late path does not clear them.
  * A primary token whose genTime is after the grace is never "ok"; only anchors/tsr/late/ can be "late".
- * row.tsa.authority / tsa_id must match the pins that verified, and the late index is checked the same way.
+ * genTime earlier than observed_at minus the skew is refused on both paths.
+ * Late index entries must carry authority and tsa_id, and both must match the pins that verified.
  */
 export function assessRowTsa(row, text, { lateFile = null, lateMeta = null, now, keysDir, graceMs, genTimeGraceMs = TSA_MISSING_GRACE_MS } = {}) {
+  const observedAt = row.statement && row.statement.observed_at;
   const ownToken = row.tsa && row.tsa.token;
   const own = ownToken ? matchAuthority(text, ownToken, { keysDir }) : null;
-  const ownOk = Boolean(own) && claimsAgree(row.tsa, own) && primaryGenTimeOk(row.statement && row.statement.observed_at, own.gen_time, genTimeGraceMs);
+  const ownOk = Boolean(own) && claimsAgree(row.tsa, own) && primaryGenTimeOk(observedAt, own.gen_time, genTimeGraceMs);
   const late = lateFile && fs.existsSync(lateFile) ? matchAuthority(text, lateFile, { keysDir }) : null;
-  const lateOk = Boolean(late) && claimsAgree(lateMeta, late);
+  const lateOk = Boolean(late) && claimsAgree(lateMeta, late, { requireBoth: true }) && genTimeOk(observedAt, late.gen_time, { graceMs: Infinity });
   const state = classifyTsa(row, {
     verify: () => ownOk,
     lateVerify: () => lateOk,
