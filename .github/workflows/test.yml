@@ -13,6 +13,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Install faketime so stub TSA clocks can be set without contacting a TSA
+        run: sudo apt-get update && sudo apt-get install -y faketime
       - name: Run every tests/*.test.mjs (no secrets, no network)
         run: |
           set -e
