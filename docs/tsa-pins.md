@@ -6,7 +6,7 @@ The witness log is hash-linked. A token in `anchors/tsr/<n>.tsr` is the one capt
 
 ## Certificates
 
-Fetched 2026-12-10 from Sectigo's published CRT hosts. `https://crt.sectigo.com` and `https://crt.usertrust.com` aborted the TLS handshake (`sslv3 alert handshake failure`) from this environment, so the bytes are the HTTP objects Sectigo names in its own Authority Information Access and CRT repository. Each file's SHA-256 is the certificate fingerprint (`openssl x509 -fingerprint -sha256`), not a hash of the PEM text.
+Sectigo certificates were fetched on 2026-12-10 over HTTP from `crt.sectigo.com` and `crt.usertrust.com`. HTTPS to those hosts aborted the TLS handshake (`sslv3 alert handshake failure`), and the HTTP URLs are the ones Sectigo publishes in Authority Information Access. The SHA-256 fingerprints below are `openssl x509 -fingerprint -sha256` of those HTTP bytes. AuditBot and AZBot each compared all four Sectigo pins to those fingerprints and reported a match. The freetsa pins are `openssl x509 -fingerprint -sha256` of `keys/freetsa-cacert.pem` and `keys/freetsa-tsa.crt`, and those files match the HTTPS originals `https://freetsa.org/files/cacert.pem` and `https://freetsa.org/files/tsa.crt`. Each SHA-256 is the certificate fingerprint, not a hash of the PEM text.
 
 | File | What it is | Source | SHA-256 |
 | --- | --- | --- | --- |
@@ -25,6 +25,13 @@ openssl ts -verify -data <statement bytes> -in <token.tsr> \
   -CAfile keys/sectigo-usertrust-rsa-ca.pem -untrusted /tmp/sectigo-tsa-chain.pem
 ```
 
-That command alone trusts certificates embedded in the token. `verifyToken` takes the signer from SignerInfo, checks that exact certificate with `-purpose timestampsign` through the pinned files only (`openssl verify -no-CAfile -no-CApath -no-CAstore`), and checks the CMS signature with `openssl cms -verify -nointern` so a different embedded certificate cannot satisfy it.
+That command alone trusts certificates embedded in the token and judges certificate time at the current clock. `verifyToken` also passes `-attime` to `openssl ts -verify` and to `openssl verify`. The value is the genTime inside the token: the time the TSA itself wrote, not a clock this program measured. A leaf that has since expired still verifies when it was valid at that claimed time. A leaf that was not yet valid at that claimed time is refused even if it is valid now. The signer is taken from SignerInfo and checked with `-purpose timestampsign` through the pinned files only (`openssl verify -no-CAfile -no-CApath -no-CAstore`). The CMS signature is checked with `openssl cms -verify -nointern`.
 
-freetsa tokens keep using `keys/freetsa-cacert.pem` and `keys/freetsa-tsa.crt`. A token that verifies only against the other authority's pins is refused.
+freetsa tokens use the pins already in this repo. SHA-256:
+
+| File | SHA-256 |
+| --- | --- |
+| `keys/freetsa-cacert.pem` | `A6:37:9E:7C:EC:C0:5F:AA:3C:BF:07:60:13:D7:45:E3:27:BB:BA:A3:8C:0B:9A:F2:24:69:D4:70:1D:18:AA:BC` |
+| `keys/freetsa-tsa.crt` | `32:E8:41:A9:5C:C1:16:41:01:FF:DE:41:29:8E:F2:FC:75:C1:C4:37:2E:F0:95:E8:8A:6B:BD:47:DF:B1:91:FC` |
+
+A token that verifies only against the other authority's pins is refused.
