@@ -25,6 +25,9 @@ jobs:
           WITNESS_ED25519_PKCS8: ${{ secrets.WITNESS_ED25519_PKCS8 }}
           FORCE: ${{ github.event.inputs.force }}
         run: node scripts/witness.mjs
+      - name: Re-timestamp statements whose RFC 3161 token is missing or was rejected (best effort)
+        continue-on-error: true
+        run: node scripts/tsa-backfill.mjs
       - name: Commit anchor log (append-only)
         run: |
           git config user.name "aziel-anchors-witness"
