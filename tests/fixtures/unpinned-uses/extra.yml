@@ -1,0 +1,12 @@
+name: extra
+on: push
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout is not the first key of this step
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: this one is pinned
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

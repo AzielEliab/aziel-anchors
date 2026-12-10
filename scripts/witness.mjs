@@ -8,6 +8,7 @@ import { buildOf, buildChanged, buildSource, isFlap } from "./build-identity.mjs
 import { requestToken } from "./tsa.mjs";
 import { assessBuildProvenance, loadCiAttestation, provenanceWarrantsAnchor, withProvenance } from "./build-provenance.mjs";
 import { receiptKeyAlert, lastRecordedKey } from "./receipt-key-guard.mjs";
+import { continuityDecision, DEGRADED_LOG } from "./anchor-continuity.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, readJsonl, getJson, rekorSubmit } from "./lib.mjs";
 
 const LOG = "anchors/log.jsonl";
@@ -32,7 +33,13 @@ for (const name of ["aznews", "4dmap"]) {
 // key being retired, or was dropped. Compared against the newest key recorded in the log, not only the last row.
 const keyAlert = receiptKeyAlert(lastRecordedKey(log), heads.receipt_key ?? null);
 if (keyAlert) {
-  console.error(`::error::${keyAlert.code}: receipt key ${keyAlert.from} -> ${keyAlert.to}`);
+  const decision = continuityDecision(keyAlert, {
+    now: new Date().toISOString(),
+    previousRunAt: last ? last.statement.observed_at : null,
+    statementObservedAt: last ? last.statement.observed_at : null,
+  });
+  fs.appendFileSync(DEGRADED_LOG, JSON.stringify(decision.degraded) + "\n");
+  console.error(`::error::${keyAlert.code}: receipt key ${keyAlert.from} -> ${keyAlert.to}; anchoring halted; outage recorded in ${DEGRADED_LOG}`);
   throw new Error(keyAlert.code);
 }
 // EXTERNAL-HEADS-1.0: godlock.uk ledger head and corpus receipt tip, read from their own endpoints.

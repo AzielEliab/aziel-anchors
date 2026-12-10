@@ -1,0 +1,9 @@
+name: flow
+on: push
+jobs:
+  unit:
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - {uses: actions/checkout@v4}
+      - name: quoted key beside a pinned ref
+        "uses": "actions/setup-node@v4"

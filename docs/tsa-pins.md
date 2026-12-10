@@ -6,7 +6,7 @@ The witness log is hash-linked. A token in `anchors/tsr/<n>.tsr` is the one capt
 
 ## Certificates
 
-Sectigo certificates were fetched on 2026-12-10 over HTTP from `crt.sectigo.com` and `crt.usertrust.com`. HTTPS to those hosts aborted the TLS handshake (`sslv3 alert handshake failure`), and the HTTP URLs are the ones Sectigo publishes in Authority Information Access. The SHA-256 fingerprints below are `openssl x509 -fingerprint -sha256` of those HTTP bytes. AuditBot and AZBot each compared all four Sectigo pins to those fingerprints and reported a match. The freetsa pins are `openssl x509 -fingerprint -sha256` of `keys/freetsa-cacert.pem` and `keys/freetsa-tsa.crt`, and those files match the HTTPS originals `https://freetsa.org/files/cacert.pem` and `https://freetsa.org/files/tsa.crt`. Each SHA-256 is the certificate fingerprint, not a hash of the PEM text.
+Sectigo certificates were fetched on 2026-12-10 over HTTP from `crt.sectigo.com` and `crt.usertrust.com`. HTTPS to those hosts aborted the TLS handshake (`sslv3 alert handshake failure`), and the HTTP URLs are the ones Sectigo publishes in Authority Information Access. The SHA-256 fingerprints below are `openssl x509 -fingerprint -sha256` of those HTTP bytes. AuditBot compared all four Sectigo pins to those fingerprints and reported a match. The freetsa pins are `openssl x509 -fingerprint -sha256` of `keys/freetsa-cacert.pem` and `keys/freetsa-tsa.crt`, and those files match the HTTPS originals `https://freetsa.org/files/cacert.pem` and `https://freetsa.org/files/tsa.crt`. Each SHA-256 is the certificate fingerprint, not a hash of the PEM text.
 
 | File | What it is | Source | SHA-256 |
 | --- | --- | --- | --- |
