@@ -56,21 +56,47 @@ export const TSA_AUTHORITIES = [
   },
 ];
 
-/** Parse `openssl ts -reply -text` output. Granted means that status and no other. */
-export function parseReplyText(txt) {
-  const status = (/Status: ([^\n.]+)/.exec(txt) || [])[1] || null;
-  const description = (/Status description: (.*)/.exec(txt) || [])[1] || null;
-  const trimmed = status ? status.trim() : "unparseable";
-  const granted = trimmed === "Granted" && /Time stamp: /.test(txt);
-  const m = /Time stamp: (.+)/.exec(txt);
-  return { granted, status: status ? trimmed : "unparseable", description, gen_time: m ? m[1].trim() : null };
+/**
+ * genTime comes only from the signed TSTInfo section. PKIStatusInfo free text is unsigned and is
+ * printed before "TST info:", so a "Time stamp:" line there is ignored. More than one Time stamp
+ * line in the TST info section is refused.
+ */
+export function parseTstGenTime(tstText) {
+  if (!tstText || !tstText.includes("TST info:")) return null;
+  const section = tstText.split("TST info:").slice(1).join("TST info:");
+  const stamps = [...section.matchAll(/^Time stamp: (.+)$/gm)].map((m) => m[1].trim());
+  return stamps.length === 1 ? stamps[0] : null;
 }
 
-/** Status of a saved TimeStampResp file. Never throws. */
+/** Status from the reply text, genTime from the signed TSTInfo text. Granted means that status and a single TST genTime. */
+export function parseReplyText(statusText, tstText = null) {
+  const status = (/Status: ([^\n.]+)/.exec(statusText) || [])[1] || null;
+  const description = (/Status description: (.*)/.exec(statusText) || [])[1] || null;
+  const trimmed = status ? status.trim() : "unparseable";
+  const gen_time = parseTstGenTime(tstText);
+  const granted = trimmed === "Granted" && gen_time !== null;
+  return { granted, status: status ? trimmed : "unparseable", description, gen_time };
+}
+
+/** Signed token text (`openssl ts -reply -token_out` then `-token_in -text`). Null when there is no TST. */
+export function tstInfoText(file) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tsa-tst-"));
+  try {
+    const der = path.join(dir, "token.der");
+    execFileSync("openssl", ["ts", "-reply", "-in", file, "-token_out", "-out", der], { stdio: "pipe" });
+    return execFileSync("openssl", ["ts", "-reply", "-token_in", "-in", der, "-text"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+  } catch {
+    return null;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Status of a saved TimeStampResp file. Never throws. A reply with no TST info is not granted. */
 export function inspectToken(file) {
   try {
-    const txt = execFileSync("openssl", ["ts", "-reply", "-in", file, "-text"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
-    return parseReplyText(txt);
+    const statusText = execFileSync("openssl", ["ts", "-reply", "-in", file, "-text"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+    return parseReplyText(statusText, tstInfoText(file));
   } catch {
     return { granted: false, status: "unparseable", description: null, gen_time: null };
   }
@@ -249,9 +275,10 @@ function verifyAgainst(text, file, auth, keysDir, { queryFile = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tsa-a-"));
   try {
     if (!pinsOk(keysDir, auth)) return false;
-    const replyText = execFileSync("openssl", ["ts", "-reply", "-in", file, "-text"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
-    const replyInfo = parseReplyText(replyText);
-    if (!imprintOk(text, replyText)) return false;
+    const statusText = execFileSync("openssl", ["ts", "-reply", "-in", file, "-text"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+    const tstText = tstInfoText(file);
+    const replyInfo = parseReplyText(statusText, tstText);
+    if (!replyInfo.gen_time || !imprintOk(text, tstText || "")) return false;
     const data = path.join(dir, "data.txt");
     fs.writeFileSync(data, text);
     const untrusted = bundleUntrusted(dir, keysDir, files);
@@ -263,7 +290,7 @@ function verifyAgainst(text, file, auth, keysDir, { queryFile = null } = {}) {
     else args.push("-data", data);
     execFileSync("openssl", args, { stdio: "pipe" });
     if (auth.pinChain && !signerBound(dir, file, ca, untrusted, replyInfo.gen_time)) return false;
-    return true;
+    return epoch;
   } catch {
     return false;
   } finally {
@@ -279,7 +306,8 @@ export function matchAuthority(text, file, { keysDir = "keys", authorities = TSA
   const info = inspectToken(file);
   if (!info.granted) return null;
   for (const auth of authorities) {
-    if (verifyAgainst(text, file, auth, keysDir)) return { id: auth.id, authority: auth.authority, gen_time: info.gen_time };
+    const epoch = verifyAgainst(text, file, auth, keysDir);
+    if (epoch !== false) return { id: auth.id, authority: auth.authority, gen_time: info.gen_time, attime_epoch: epoch };
   }
   return null;
 }

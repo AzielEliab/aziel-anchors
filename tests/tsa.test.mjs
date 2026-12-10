@@ -24,8 +24,10 @@ t(() => assert.match(inspectToken(rejected).status, /Rejected/));
 t(() => assert.equal(inspectToken(good).granted, true));
 t(() => assert.equal(inspectToken("tests/tsa.test.mjs").status, "unparseable"));
 t(() => assert.equal(parseReplyText("Status info:\nStatus: Rejected.\nStatus description: x\n").granted, false));
-t(() => assert.equal(parseReplyText("Status: Granted with mods.\nTime stamp: Dec 10 00:00:00 2026 GMT\n").granted, false));
-t(() => assert.equal(parseReplyText("Status: Granted.\nTime stamp: Dec 10 00:00:00 2026 GMT\n").granted, true));
+t(() => assert.equal(parseReplyText("Status: Granted with mods.\n", "TST info:\nTime stamp: Dec 10 00:00:00 2026 GMT\n").granted, false));
+t(() => assert.equal(parseReplyText("Status: Granted.\nTime stamp: Dec 10 00:00:00 2026 GMT\n").granted, false));
+t(() => assert.equal(parseReplyText("Status: Granted.\n", "TST info:\nTime stamp: Dec 10 00:00:00 2026 GMT\n").granted, true));
+t(() => assert.equal(parseReplyText("Status: Granted.\n", "TST info:\nTime stamp: A\nTime stamp: B\n").gen_time, null));
 t(() => assert.equal(verifyToken(text247, good), true));
 t(() => assert.equal(verifyToken(text247 + " ", good), false));  // different bytes
 t(() => assert.equal(verifyToken(text247, rejected), false));
@@ -185,6 +187,10 @@ const freetsaVerified = { id: "freetsa", authority: "https://freetsa.org" };
 t(() => assert.equal(claimsAgree({ authority: "https://freetsa.org", tsa_id: "sectigo" }, freetsaVerified, { requireBoth: true }), false));
 t(() => assert.equal(claimsAgree({ authority: "https://freetsa.org", tsa_id: "" }, freetsaVerified, { requireBoth: true }), false));
 t(() => assert.equal(claimsAgree({ authority: "https://freetsa.org", tsa_id: "freetsa" }, freetsaVerified, { requireBoth: true }), true));
+t(() => assert.equal(genTimeOk("2026-12-10T05:55:52.000Z", "not-a-time"), false));
+t(() => assert.equal(primaryGenTimeOk("not-a-date", "Dec 10 05:55:52 2026 GMT"), false));
+t(() => assert.equal(genTimeOk("2026-12-10T05:55:52.000Z", "not-a-time"), false));
+t(() => assert.equal(primaryGenTimeOk("not-a-date", "Dec 10 05:55:52 2026 GMT"), false));
 t(() => assert.equal(assessRowTsa({ statement: { n: 1, observed_at: new Date(sectigoGt).toISOString() }, tsa: { token: rejected, authority: "https://freetsa.org" } }, sectigoData, {
   lateFile: sectigoTok,
   lateMeta: { authority: "https://timestamp.sectigo.com", tsa_id: "freetsa" },
@@ -460,4 +466,44 @@ other_policies = 1.2.3.4.1
   t(() => assert.match(run(["openssl", "x509", "-in", "later.pem", "-noout", "-dates"]).toString(), /notBefore=Jun +1 00:00:00 2026 GMT/));
   t(() => assert.equal(verifyToken(data, path.join(dir, "later.tsr"), { keysDir: dir, authorities: [auth("later.pem")] }), false));
 }
+function derLen(len) {
+  if (len < 128) return Buffer.from([len]);
+  const bytes = [];
+  let x = len;
+  while (x > 0) { bytes.unshift(x & 0xff); x = Math.floor(x / 256); }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+function derTag(tag, content) {
+  return Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+}
+function derSeq(parts) { return derTag(0x30, Buffer.concat(parts)); }
+const sectigoRaw = fs.readFileSync(sectigoTok);
+assert.equal(sectigoRaw[9], 0x30);
+const spoof = "x\nTime stamp: Dec  7 02:00:00 2026 GMT";
+const statusInfo = derSeq([
+  derTag(0x02, Buffer.from([0])),
+  derSeq([derTag(0x0c, Buffer.from(spoof, "utf8"))]),
+]);
+const rewrapped = derSeq([statusInfo, sectigoRaw.subarray(9)]);
+const rewrappedPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "tsa-spoof-")), "spoof.tsr");
+fs.writeFileSync(rewrappedPath, rewrapped);
+const realEpoch = Math.floor(Date.parse("2026-12-10T05:55:52Z") / 1000);
+t(() => assert.equal(inspectToken(rewrappedPath).gen_time, "Dec 10 05:55:52 2026 GMT"));
+t(() => assert.equal(genTimeOk("2026-12-10T05:55:52.000Z", inspectToken(rewrappedPath).gen_time, { skewMs: 0, graceMs: 0 }), true));
+const spoofRow = {
+  statement: { n: 1, observed_at: "2026-12-07T02:00:00.000Z" },
+  tsa: { token: rewrappedPath, authority: "https://timestamp.sectigo.com", tsa_id: "sectigo" },
+};
+t(() => assert.equal(assessRowTsa(spoofRow, sectigoData).state, "bad"));
+t(() => {
+  const hit = matchAuthority(sectigoData, rewrappedPath);
+  assert.equal(hit.attime_epoch, realEpoch);
+  assert.equal(hit.gen_time, "Dec 10 05:55:52 2026 GMT");
+});
+const noTst = derSeq([derSeq([derTag(0x02, Buffer.from([0]))])]);
+const noTstPath = path.join(path.dirname(rewrappedPath), "notst.tsr");
+fs.writeFileSync(noTstPath, noTst);
+t(() => assert.equal(inspectToken(noTstPath).granted, false));
+t(() => assert.equal(inspectToken(noTstPath).gen_time, null));
+t(() => assert.equal(verifyToken(sectigoData, noTstPath), false));
 console.log(`tsa: ${n} passed`);
