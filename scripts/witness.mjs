@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { readExternalHeads } from "./external-heads.mjs";
 import { buildOf, buildChanged, buildSource, isFlap } from "./build-identity.mjs";
+import { requestToken } from "./tsa.mjs";
 import { assessBuildProvenance, loadCiAttestation, provenanceWarrantsAnchor, withProvenance } from "./build-provenance.mjs";
 import { receiptKeyAlert, lastRecordedKey } from "./receipt-key-guard.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, readJsonl, getJson, rekorSubmit } from "./lib.mjs";
@@ -89,17 +90,13 @@ const sig = sign(key, text);
 
 let tsa = null;
 try {
-  fs.writeFileSync("/tmp/statement.txt", text);
-  execFileSync("openssl", ["ts", "-query", "-data", "/tmp/statement.txt", "-sha256", "-cert", "-out", "/tmp/q.tsq"]);
-  const res = await fetch("https://freetsa.org/tsr", { method: "POST", headers: { "content-type": "application/timestamp-query" }, body: fs.readFileSync("/tmp/q.tsq") });
-  if (!res.ok) throw new Error("freetsa " + res.status);
+  // A token is kept only when freetsa answered Granted and it verifies over these exact bytes (scripts/tsa.mjs).
   const path = `anchors/tsr/${statement.n}.tsr`;
-  fs.writeFileSync(path, Buffer.from(await res.arrayBuffer()));
-  const txt = execFileSync("openssl", ["ts", "-reply", "-in", path, "-text"]).toString();
-  const m = txt.match(/Time stamp: (.+)/);
-  tsa = { authority: "https://freetsa.org", rfc: 3161, token: path, gen_time: m ? m[1].trim() : null };
+  const got = await requestToken(text, path);
+  tsa = { authority: "https://freetsa.org", rfc: 3161, token: path, gen_time: got.gen_time };
 } catch (err) {
-  console.log("TSA skipped:", err.message);
+  // No bad token is written. scripts/tsa-backfill.mjs re-timestamps this statement later.
+  console.log("::warning::TSA skipped:", err.message);
 }
 let rekor = null;
 try {

@@ -3,7 +3,7 @@
 // checks that the live runtime still holds every head of the newest statement (append-only),
 // and seals its own chained, signed check receipt in audits/log.jsonl. Never writes the runtime.
 import fs from "node:fs";
-import { execFileSync } from "node:child_process";
+import { LATE_DIR, classifyTsa, readLateIndex, verifyToken } from "./tsa.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, verify, readJsonl, getJson, keyFor } from "./lib.mjs";
 
 const pinnedWitness = fs.readFileSync("keys/witness.pub", "utf8").trim();
@@ -15,6 +15,8 @@ const anchors = readJsonl("anchors/log.jsonl");
 const findings = [];
 let prev = ZERO;
 let tsaOk = 0, rekorOk = 0;
+const tsaLate = [];
+const lateIndex = readLateIndex();
 for (const row of anchors) {
   const text = canonicalize(row.statement);
   const n = row.statement.n;
@@ -22,15 +24,15 @@ for (const row of anchors) {
   if (row.statement.prev_statement_hash !== prev) findings.push({ n, code: "ANCHOR-ORDER-BREAK" });
   const wk = keyFor("witness", n);
   if (row.public_key !== wk || !verify(wk, text, row.sig)) findings.push({ n, code: "ANCHOR-SIG-BAD" });
-  if (row.tsa && row.tsa.token) {
-    try {
-      fs.writeFileSync("/tmp/a.txt", text);
-      execFileSync("openssl", ["ts", "-verify", "-data", "/tmp/a.txt", "-in", row.tsa.token, "-CAfile", "keys/freetsa-cacert.pem", "-untrusted", "keys/freetsa-tsa.crt"], { stdio: "pipe" });
-      tsaOk++;
-    } catch {
-      findings.push({ n, code: "AUDIT-TSA-BAD" });
-    }
-  }
+  const lateFile = lateIndex[n] ? `${LATE_DIR}/${n}.tsr` : null;
+  const tsaState = classifyTsa(row, {
+    verify: (t) => verifyToken(text, t),
+    lateVerify: () => Boolean(lateFile && fs.existsSync(lateFile) && verifyToken(text, lateFile)),
+  });
+  if (tsaState === "ok") tsaOk++;
+  else if (tsaState === "late") { tsaOk++; tsaLate.push(n); }
+  else if (tsaState === "bad") findings.push({ n, code: "AUDIT-TSA-BAD" });
+  else if (tsaState === "missing") findings.push({ n, code: "AUDIT-TSA-MISSING" });
   if (row.rekor && row.rekor.uuid) {
     try {
       const j = await getJson(`https://rekor.sigstore.dev/api/v1/log/entries/${row.rekor.uuid}`);
@@ -85,6 +87,7 @@ const statement = {
   witness_entries: anchors.length,
   witness_head: latest ? { n: latest.statement.n, statement_hash: latest.statement_hash } : null,
   tsa_verified: tsaOk,
+  ...(tsaLate.length ? { tsa_late: tsaLate } : {}),
   rekor_verified: rekorOk,
   live_checks: live,
   findings,
