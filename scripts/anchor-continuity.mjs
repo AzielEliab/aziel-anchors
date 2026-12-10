@@ -20,6 +20,8 @@ export function continuityDecision(alert, { now, previousRunAt = null, statement
       anchoring: "halted",
       assurance: "blocked",
       outage: true,
+      record: "unsigned record",
+      evidence: false,
       statement_appended: false,
       witness_age_ms: freshness.witness_age_ms,
       schedule_state: freshness.state,

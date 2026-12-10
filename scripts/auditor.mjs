@@ -3,14 +3,32 @@
 // checks that the live runtime still holds every head of the newest statement (append-only),
 // and seals its own chained, signed check receipt in audits/log.jsonl. Never writes the runtime.
 import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { LATE_DIR, assessRowTsa, readLateIndex } from "./tsa.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, verify, readJsonl, getJson, keyFor } from "./lib.mjs";
 import { sealedWitnessFields } from "./audit-statement.mjs";
 
+export async function runAuditor({ cwd = process.cwd(), now, fetchImpl } = {}) {
+  if (typeof now !== "string" || now === "") throw new Error("audit clock must be an ISO timestamp");
+  const previousCwd = process.cwd();
+  const previousFetch = globalThis.fetch;
+  process.chdir(cwd);
+  if (fetchImpl) globalThis.fetch = fetchImpl;
+  try {
+    return await sealAudit(now);
+  } finally {
+    globalThis.fetch = previousFetch;
+    process.chdir(previousCwd);
+  }
+}
+
+async function sealAudit(now) {
 const pinnedWitness = fs.readFileSync("keys/witness.pub", "utf8").trim();
 const pinnedAuditor = fs.readFileSync("keys/auditor.pub", "utf8").trim();
 const { key, pub } = loadKey("AUDITOR_ED25519_PKCS8");
 if (pub !== pinnedAuditor) throw new Error("auditor secret does not match keys/auditor.pub");
+if (!pinnedWitness) throw new Error("keys/witness.pub is empty");
 
 const anchors = readJsonl("anchors/log.jsonl");
 const findings = [];
@@ -87,7 +105,7 @@ const sealed = sealedWitnessFields({
   latest,
   findings,
   anchorCount: anchors.length,
-  now: process.env.AUDITOR_NOW || new Date().toISOString(),
+  now,
 });
 const statement = {
   spec: "AZRT-AUDITOR-1.0",
@@ -111,3 +129,16 @@ fs.appendFileSync("audits/log.jsonl", JSON.stringify({ statement, statement_hash
 const issuerCounts = {};
 for (const item of tsaIssuers) issuerCounts[item.tsa_id] = (issuerCounts[item.tsa_id] || 0) + 1;
 console.log(statement.verdict, "tsa_issuers", JSON.stringify(issuerCounts), JSON.stringify(findings).slice(0, 400));
+  return statement;
+}
+
+function isDirectRun() {
+  const arg = process.argv[1];
+  if (!arg) return false;
+  return pathToFileURL(path.resolve(arg)).href === import.meta.url;
+}
+
+if (isDirectRun()) {
+  // The process clock is the only clock. An environment variable does not move it.
+  await runAuditor({ now: new Date().toISOString() });
+}

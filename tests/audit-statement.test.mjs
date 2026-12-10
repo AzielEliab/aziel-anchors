@@ -9,13 +9,14 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { gateVerdict } from "../scripts/audit-verdict-gate.mjs";
 import { ZERO, canonicalize, sha256, sign } from "../scripts/lib.mjs";
-import { sealedWitnessFields } from "../scripts/audit-statement.mjs";
+import { runAuditor as sealAudit } from "../scripts/auditor.mjs";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const auditorPath = path.join(repo, "scripts", "auditor.mjs");
 const stubPath = path.join(repo, "tests", "fixtures", "refuse-network.mjs");
-const NOW = "2026-12-10T12:00:00.000Z";
-const nowMs = Date.parse(NOW);
+const nowMs = Date.now();
+const NOW = new Date(nowMs).toISOString();
+const iso = (offsetMs) => new Date(nowMs + offsetMs).toISOString();
 
 function ed25519() {
   const { privateKey } = crypto.generateKeyPairSync("ed25519");
@@ -26,6 +27,8 @@ function ed25519() {
 
 const witness = ed25519();
 const auditorKey = ed25519();
+process.env.AUDITOR_ED25519_PKCS8 = auditorKey.pkcs8;
+delete process.env.AUDITOR_NOW;
 
 function statementAt(observed) {
   return {
@@ -58,11 +61,19 @@ function prepare(row) {
   return dir;
 }
 
-function runAuditor(dir) {
+const fetchImpl = async (url) => {
+  throw new Error("refused network " + url);
+};
+
+function seal(dir, now) {
+  return sealAudit({ cwd: dir, now, fetchImpl });
+}
+
+function runCli(dir, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--import", stubPath, auditorPath], {
       cwd: dir,
-      env: { ...process.env, AUDITOR_NOW: NOW, AUDITOR_ED25519_PKCS8: auditorKey.pkcs8 },
+      env: { ...process.env, AUDITOR_ED25519_PKCS8: auditorKey.pkcs8, ...extraEnv },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
@@ -83,8 +94,8 @@ let n = 0;
 const t = async (fn) => { await fn(); n++; };
 
 await t(async () => {
-  const dir = prepare(signedRow(statementAt("2026-12-10T11:59:00.000Z")));
-  const statement = await runAuditor(dir);
+  const dir = prepare(signedRow(statementAt(iso(-60 * 1000))));
+  const statement = await seal(dir, NOW);
   assert.equal(statement.verdict, "AUDIT-PASS");
   assert.equal(statement.witness_freshness.current_witness, true);
   assert.equal(statement.witness_freshness.alert, null);
@@ -96,8 +107,8 @@ await t(async () => {
 });
 
 await t(async () => {
-  const dir = prepare(signedRow(statementAt("2026-12-10T11:44:00.000Z")));
-  const statement = await runAuditor(dir);
+  const dir = prepare(signedRow(statementAt(iso(-16 * 60 * 1000))));
+  const statement = await seal(dir, NOW);
   assert.equal(statement.verdict, "AUDIT-DEGRADED");
   assert.equal(statement.witness_freshness.alert, "WITNESS-STALE");
   assert.equal(statement.witness_freshness.current_witness, false);
@@ -111,8 +122,8 @@ await t(async () => {
 });
 
 await t(async () => {
-  const dir = prepare(signedRow(statementAt("2026-12-10T12:02:01.000Z")));
-  const statement = await runAuditor(dir);
+  const dir = prepare(signedRow(statementAt(iso(121 * 1000))));
+  const statement = await seal(dir, NOW);
   assert.equal(statement.verdict, "AUDIT-DEGRADED");
   assert.equal(statement.witness_freshness.alert, "WITNESS-STALE");
   assert.equal(statement.witness_freshness.current_witness, false);
@@ -123,8 +134,8 @@ await t(async () => {
 });
 
 await t(async () => {
-  const dir = prepare(signedRow(statementAt("2026-12-10T11:59:00.000Z"), { breakHash: true }));
-  const statement = await runAuditor(dir);
+  const dir = prepare(signedRow(statementAt(iso(-60 * 1000)), { breakHash: true }));
+  const statement = await seal(dir, NOW);
   assert.equal(statement.verdict, "AUDIT-FAIL");
   assert.equal(statement.findings[0].code, "ANCHOR-MISMATCH");
   assert.equal(statement.witness_head.n, 1);
@@ -134,7 +145,7 @@ await t(async () => {
 
 await t(async () => {
   const dir = prepare(null);
-  const statement = await runAuditor(dir);
+  const statement = await seal(dir, NOW);
   assert.equal(statement.verdict, "AUDIT-EMPTY");
   assert.equal(statement.witness_entries, 0);
   assert.equal(statement.witness_head, null);
@@ -142,34 +153,66 @@ await t(async () => {
   assert.equal(statement.audited_at, NOW);
 });
 
+await t(async () => {
+  const observed = iso(-16 * 60 * 1000);
+  const dir = prepare(signedRow(statementAt(observed)));
+  delete process.env.AUDITOR_NOW;
+  const statement = await runCli(dir, { AUDITOR_NOW: observed });
+  assert.notEqual(statement.verdict, "AUDIT-PASS");
+  assert.equal(statement.verdict, "AUDIT-DEGRADED");
+  assert.equal(statement.witness_freshness.alert, "WITNESS-STALE");
+  assert.notEqual(statement.audited_at, observed);
+});
+
+const clockFiles = [
+  "scripts/auditor.mjs",
+  "scripts/witness.mjs",
+  "scripts/tsa.mjs",
+  "scripts/tsa-backfill.mjs",
+  "scripts/witness-freshness.mjs",
+  "scripts/audit-statement.mjs",
+];
+const clockEnv = /process\.env\.(?:AUDITOR_NOW|FAKE_TIME|SOURCE_DATE_EPOCH|[A-Z0-9_]*_NOW)\b|FAKE_TIME|SOURCE_DATE_EPOCH/;
+await t(async () => {
+  for (const file of clockFiles) {
+    assert.doesNotMatch(fs.readFileSync(file, "utf8"), clockEnv, file);
+  }
+});
+
 const sourcePath = auditorPath;
 const original = fs.readFileSync(sourcePath, "utf8");
 const mutants = [
-  ["now: latest.statement.observed_at", "now: process.env.AUDITOR_NOW || new Date().toISOString()", "now: latest.statement.observed_at", async () => {
-    const dir = prepare(signedRow(statementAt("2026-12-10T11:44:00.000Z")));
-    const statement = await runAuditor(dir);
+  ["now: latest.statement.observed_at", "anchorCount: anchors.length,\n  now,", "anchorCount: anchors.length,\n  now: latest.statement.observed_at,", async () => {
+    const dir = prepare(signedRow(statementAt(iso(-16 * 60 * 1000))));
+    const statement = await runCli(dir);
     assert.notEqual(statement.verdict, "AUDIT-DEGRADED");
   }],
   ["latest: null", "  latest,\n", "  latest: null,\n", async () => {
-    const dir = prepare(signedRow(statementAt("2026-12-10T11:59:00.000Z")));
-    const statement = await runAuditor(dir);
+    const dir = prepare(signedRow(statementAt(new Date(Date.now() - 60 * 1000).toISOString())));
+    const statement = await runCli(dir);
     assert.notEqual(statement.verdict, "AUDIT-PASS");
   }],
   ["findings: []", "  findings,\n", "  findings: [],\n", async () => {
-    const dir = prepare(signedRow(statementAt("2026-12-10T11:59:00.000Z"), { breakHash: true }));
-    const statement = await runAuditor(dir);
+    const dir = prepare(signedRow(statementAt(new Date(Date.now() - 60 * 1000).toISOString()), { breakHash: true }));
+    const statement = await runCli(dir);
     assert.notEqual(statement.verdict, "AUDIT-FAIL");
   }],
   ["anchorCount: 1", "anchorCount: anchors.length,", "anchorCount: 1,", async () => {
     const dir = prepare(null);
-    const statement = await runAuditor(dir);
+    const statement = await runCli(dir);
     assert.notEqual(statement.verdict, "AUDIT-EMPTY");
     assert.equal(statement.witness_entries, 1);
   }],
   ["fixed audited_at", "audited_at: sealed.audited_at,", "audited_at: \"2020-01-01T00:00:00.000Z\",", async () => {
-    const dir = prepare(signedRow(statementAt("2026-12-10T11:59:00.000Z")));
-    const statement = await runAuditor(dir);
-    assert.notEqual(statement.audited_at, NOW);
+    const dir = prepare(signedRow(statementAt(new Date(Date.now() - 60 * 1000).toISOString())));
+    const statement = await runCli(dir);
+    assert.equal(statement.audited_at, "2020-01-01T00:00:00.000Z");
+  }],
+  ["restore AUDITOR_NOW", "await runAuditor({ now: new Date().toISOString() });", "await runAuditor({ now: process.env.AUDITOR_NOW || new Date().toISOString() });", async () => {
+    const observed = iso(-16 * 60 * 1000);
+    const dir = prepare(signedRow(statementAt(observed)));
+    const statement = await runCli(dir, { AUDITOR_NOW: observed });
+    assert.equal(statement.verdict, "AUDIT-PASS");
   }],
 ];
 

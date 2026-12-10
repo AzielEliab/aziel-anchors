@@ -17,6 +17,8 @@ for (const code of ["RECEIPT-KEY-DROPPED", "RECEIPT-KEY-CHANGED-UNRETIRED", "REC
   t(() => assert.equal(decision.halt, true, code));
   t(() => assert.equal(decision.appendStatement, false, code));
   t(() => assert.equal(decision.degraded.outage, true, code));
+  t(() => assert.equal(decision.degraded.record, "unsigned record", code));
+  t(() => assert.equal(decision.degraded.evidence, false, code));
   t(() => assert.equal(decision.degraded.anchoring, "halted", code));
   t(() => assert.equal(decision.degraded.assurance, "blocked", code));
   t(() => assert.equal(decision.degraded.statement_appended, false, code));
