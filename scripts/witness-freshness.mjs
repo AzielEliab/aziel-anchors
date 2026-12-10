@@ -6,6 +6,7 @@
 import fs from "node:fs";
 
 export const WITNESS_INTERVAL_MS = 15 * 60 * 1000;
+export const WITNESS_FUTURE_SKEW_MS = 2 * 60 * 1000;
 export const WITNESS_STALE = "WITNESS-STALE";
 export const SCHEDULE_LOG = "anchors/schedule.jsonl";
 
@@ -24,7 +25,8 @@ function toIso(value) {
 /**
  * Judge the schedule against `now`.
  * current_witness is true only when a previous run exists and the gap is within the interval.
- * `claim: "current"` does not override a miss.
+ * A timestamp up to WITNESS_FUTURE_SKEW_MS ahead of `now` is clock skew.
+ * Anything further in the future is WITNESS-STALE. `claim: "current"` does not override that.
  */
 export function assessWitnessSchedule({
   previousRunAt = null,
@@ -41,10 +43,15 @@ export function assessWitnessSchedule({
   const stmtMs = parseTime(statementObservedAt);
   const scheduleGapMs = prevMs == null ? null : nowMs - prevMs;
   const witnessAgeMs = stmtMs == null ? null : nowMs - stmtMs;
-  const scheduleMissed = scheduleGapMs == null || scheduleGapMs > interval;
+  const beyondSkew = (deltaMs) => deltaMs != null && deltaMs < -WITNESS_FUTURE_SKEW_MS;
+  const scheduleMissed = scheduleGapMs == null || scheduleGapMs > interval || beyondSkew(scheduleGapMs) || beyondSkew(witnessAgeMs);
   const state = scheduleMissed ? "stale" : "current";
   const current_witness = state === "current";
-  const statement_state = witnessAgeMs == null ? "unknown" : witnessAgeMs > interval ? "stale" : "current";
+  const statement_state = witnessAgeMs == null
+    ? "unknown"
+    : witnessAgeMs > interval || beyondSkew(witnessAgeMs)
+      ? "stale"
+      : "current";
   return {
     spec: "AZRT-WITNESS-SCHEDULE-1.0",
     evaluated_at: new Date(nowMs).toISOString(),

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  WITNESS_FUTURE_SKEW_MS,
   WITNESS_INTERVAL_MS,
   WITNESS_STALE,
   assessWitnessSchedule,
@@ -15,6 +16,10 @@ import {
   witnessScheduleRecord,
 } from "../scripts/witness-freshness.mjs";
 
+globalThis.fetch = async (url) => {
+  throw new Error("refused network " + url);
+};
+
 let n = 0;
 const t = (fn) => { fn(); n++; };
 const HOUR = 60 * 60 * 1000;
@@ -22,6 +27,7 @@ const now = Date.parse("2026-12-09T18:07:59.410Z");
 const iso = (ms) => new Date(ms).toISOString();
 
 t(() => assert.equal(WITNESS_INTERVAL_MS, 15 * 60 * 1000));
+t(() => assert.equal(WITNESS_FUTURE_SKEW_MS, 2 * 60 * 1000));
 t(() => assert.match(fs.readFileSync(".github/workflows/witness.yml", "utf8"), /cron:\s*"\*\/15 \* \* \* \*"/));
 
 // Measured schedule gaps from 2026-12-01 through 2026-12-09: median 8.5 h, max 26.1 h.
@@ -160,9 +166,48 @@ t(() => {
   assert.equal(absent.witness_age_ms, 8.5 * HOUR);
 });
 
+// Exactly two minutes ahead is allowed skew. One millisecond further is WITNESS-STALE.
+t(() => {
+  const atSkew = assessWitnessSchedule({
+    previousRunAt: iso(now + WITNESS_FUTURE_SKEW_MS),
+    statementObservedAt: iso(now + WITNESS_FUTURE_SKEW_MS),
+    now,
+    claim: "current",
+  });
+  assert.equal(atSkew.witness_age_ms, -WITNESS_FUTURE_SKEW_MS);
+  assert.equal(atSkew.current_witness, true);
+  assert.equal(atSkew.alert, null);
+  assert.equal(atSkew.statement_state, "current");
+});
+t(() => {
+  const pastSkew = assessWitnessSchedule({
+    previousRunAt: iso(now + WITNESS_FUTURE_SKEW_MS + 1),
+    statementObservedAt: iso(now + WITNESS_FUTURE_SKEW_MS + 1),
+    now,
+    claim: "current",
+  });
+  assert.ok(pastSkew.witness_age_ms < -WITNESS_FUTURE_SKEW_MS);
+  assert.equal(pastSkew.state, "stale");
+  assert.equal(pastSkew.statement_state, "stale");
+  assert.equal(pastSkew.alert, WITNESS_STALE);
+  assert.equal(pastSkew.current_witness, false);
+  assert.equal(pastSkew.refused_claim, "current");
+});
+t(() => {
+  const futureStatement = assessWitnessSchedule({
+    previousRunAt: iso(now - 60 * 1000),
+    statementObservedAt: iso(now + WITNESS_FUTURE_SKEW_MS + 1),
+    now,
+    claim: "current",
+  });
+  assert.equal(futureStatement.current_witness, false);
+  assert.equal(futureStatement.alert, WITNESS_STALE);
+  assert.equal(futureStatement.statement_state, "stale");
+});
+
 const auditor = fs.readFileSync("scripts/auditor.mjs", "utf8");
-t(() => assert.match(auditor, /witness_freshness/));
-t(() => assert.match(auditor, /freshnessForAudit/));
+t(() => assert.match(auditor, /witness_freshness:\s*sealed\.witness_freshness/));
+t(() => assert.match(auditor, /sealedWitnessFields\(/));
 
 const witness = fs.readFileSync("scripts/witness.mjs", "utf8");
 const witnessYml = fs.readFileSync(".github/workflows/witness.yml", "utf8");

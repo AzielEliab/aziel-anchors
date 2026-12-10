@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import { LATE_DIR, classifyTsa, readLateIndex, verifyToken } from "./tsa.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, verify, readJsonl, getJson, keyFor } from "./lib.mjs";
-import { freshnessForAudit } from "./witness-freshness.mjs";
+import { sealedWitnessFields } from "./audit-statement.mjs";
 
 const pinnedWitness = fs.readFileSync("keys/witness.pub", "utf8").trim();
 const pinnedAuditor = fs.readFileSync("keys/auditor.pub", "utf8").trim();
@@ -80,19 +80,17 @@ if (latest) {
 }
 const audits = readJsonl("audits/log.jsonl");
 const lastAudit = audits[audits.length - 1];
-const auditedAt = new Date().toISOString();
-const observedAt = latest ? latest.statement.observed_at : null;
-// Age is the newest statement. A run that does not append a statement does not commit a schedule line.
-const witness_freshness = freshnessForAudit({
-  scheduleRecord: observedAt ? { run_at: observedAt, statement_observed_at: observedAt, alert: null } : null,
-  statementObservedAt: observedAt,
-  now: auditedAt,
+const sealed = sealedWitnessFields({
+  latest,
+  findings,
+  anchorCount: anchors.length,
+  now: new Date().toISOString(),
 });
 const statement = {
   spec: "AZRT-AUDITOR-1.0",
   n: audits.length + 1,
   prev_audit_hash: lastAudit ? lastAudit.statement_hash : ZERO,
-  audited_at: auditedAt,
+  audited_at: sealed.audited_at,
   witness_entries: anchors.length,
   witness_head: latest ? { n: latest.statement.n, statement_hash: latest.statement_hash } : null,
   tsa_verified: tsaOk,
@@ -100,8 +98,8 @@ const statement = {
   rekor_verified: rekorOk,
   live_checks: live,
   findings,
-  verdict: anchors.length === 0 ? "AUDIT-EMPTY" : findings.length ? "AUDIT-FAIL" : "AUDIT-PASS",
-  witness_freshness,
+  verdict: sealed.verdict,
+  witness_freshness: sealed.witness_freshness,
   auditor: { repo: "AzielEliab/aziel-anchors", run_id: process.env.GITHUB_RUN_ID || null, key: "keys/auditor.pub" },
 };
 const text = canonicalize(statement);

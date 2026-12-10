@@ -1,0 +1,7 @@
+name: also
+on: push
+jobs:
+  unit:
+    steps:
+      - run: echo hi
+        uses: actions/setup-node@v4

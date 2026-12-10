@@ -10,7 +10,7 @@ This repository does not generate an operator root. This procedure does not put 
 
 needs owner decision, by Aziel Eliab, before any rotation can succeed:
 
-1. Custody of the root private key. It is not committed. It is not stored in `WITNESS_ED25519_PKCS8` or `AUDITOR_ED25519_PKCS8`. Those Actions secrets are the keys a rotation is meant to constrain. The owner holds the root private key outside this repository.
+1. Custody of a root private key. No such key exists yet: this repository has not generated one, and the published pin is null. It must not be committed, and it must not be stored in `WITNESS_ED25519_PKCS8` or `AUDITOR_ED25519_PKCS8`. Those Actions secrets are the keys a rotation is meant to constrain. If a root is created later, its private key stays outside this repository.
 2. Publication of the root public key only. A later commit may set `keys/operator-root.json` `public_key` to the 32-byte Ed25519 public key, base64url, no padding. The file stays a public pin. `keys/epochs.json` is not rewritten. `anchors/log.jsonl` is not rewritten.
 3. Whether a lost root is replaced. This document does not choose a replacement.
 
