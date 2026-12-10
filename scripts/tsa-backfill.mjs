@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { canonicalize, readJsonl } from "./lib.mjs";
-import { LATE_DIR, classifyTsa, readLateIndex, requestToken, verifyToken } from "./tsa.mjs";
+import { LATE_DIR, assessRowTsa, readLateIndex, requestToken } from "./tsa.mjs";
 
 const rows = readJsonl("anchors/log.jsonl");
 const index = readLateIndex();
@@ -18,7 +18,9 @@ for (const row of rows) {
   const n = row.statement.n;
   const text = canonicalize(row.statement);
   const late = index[n] ? path.join(LATE_DIR, `${n}.tsr`) : null;
-  const state = classifyTsa(row, { verify: (t) => verifyToken(text, t), lateVerify: () => Boolean(late && fs.existsSync(late) && verifyToken(text, late)), graceMs: 0 });
+  // graceMs 0 backfills a missing token immediately. genTime grace stays the default 24 h,
+  // so a witness-time token is not treated as late just because this step does not wait.
+  const state = assessRowTsa(row, text, { lateFile: late, lateMeta: index[n] || null, graceMs: 0 }).state;
   if (state === "ok" || state === "late") continue;
   const out = path.join(LATE_DIR, `${n}.tsr`);
   try {

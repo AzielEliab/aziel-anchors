@@ -48,12 +48,9 @@ await ta(async () => {
   assert.equal(fs.existsSync(out), false);
 });
 await ta(async () => {
-  // rejected twice, then a good token: retries and keeps the good one
-  let calls = 0;
-  const f = async () => (++calls < 3 ? resp(rejected)() : resp(good)());
-  const got = await requestToken(text247, out, { fetchImpl: f, attempts: 4, sleep: noSleep });
-  assert.equal(got.attempts, 3);
-  assert.equal(verifyToken(text247, out), true);
+  // Right statement bytes, but this Granted token was minted for a different query. The nonce does not match.
+  await assert.rejects(() => requestToken(text247, out, { fetchImpl: resp(good), attempts: 1, sleep: noSleep }), /does not verify/);
+  assert.equal(fs.existsSync(out), false);
 });
 
 // Classification of every row in the real log (current repo state).
@@ -108,29 +105,7 @@ t(() => {
   assert.equal(a, b);
 });
 
-await ta(async () => {
-  // freetsa answers first when it returns a token that verifies. Sectigo is not called.
-  const seen = [];
-  const got = await requestToken(text247, out, { fetchImpl: async (url) => { seen.push(url); return resp(good)(); }, attempts: 4, sleep: noSleep });
-  assert.deepEqual(seen, ["https://freetsa.org/tsr"]);
-  assert.equal(got.id, "freetsa");
-  assert.equal(got.authority, "https://freetsa.org");
-});
-const out2 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "tsa-t-")), "y.tsr");
-await ta(async () => {
-  // freetsa rejected (the 248 body), then Sectigo Granted. Order is the default list.
-  const seen = [];
-  const fetchImpl = async (url) => {
-    seen.push(url);
-    return String(url).includes("freetsa") ? resp(rejected)() : resp(sectigoTok)();
-  };
-  const got = await requestToken(sectigoData, out2, { fetchImpl, attempts: 2, sleep: noSleep });
-  assert.deepEqual(seen, ["https://freetsa.org/tsr", "https://freetsa.org/tsr", "https://timestamp.sectigo.com"]);
-  assert.equal(got.id, "sectigo");
-  assert.equal(got.attempts, 1);
-  assert.equal(verifyToken(sectigoData, out2), true);
-  assert.notEqual(fs.readFileSync(out2).length, fs.readFileSync(rejected).length);
-});
+t(() => assert.deepEqual(TSA_AUTHORITIES.map((a) => a.url), ["https://freetsa.org/tsr", "https://timestamp.sectigo.com"]));
 await ta(async () => {
   const missed = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "tsa-t-")), "z.tsr");
   await assert.rejects(() => requestToken(text247, missed, {
@@ -157,6 +132,159 @@ const bad247 = { statement: row247.statement, tsa: { token: rejected, authority:
 t(() => assert.equal(assessRowTsa(bad247, text247, { lateFile: rejected }).state, "bad"));
 t(() => assert.equal(assessRowTsa(bad247, text247, { lateFile: good }).state, "late"));
 t(() => assert.equal(assessRowTsa(bad247, text247, { lateFile: good }).tsa_id, "freetsa"));
+t(() => assert.equal(assessRowTsa(row247, text247).state, "ok"));
+
+const sectigoGt = Date.parse(inspectToken(sectigoTok).gen_time.replace(/\s+/g, " "));
+const sectigoRow = (observedAt, tsa) => ({ statement: { n: 1, observed_at: observedAt }, tsa: { token: sectigoTok, authority: "https://timestamp.sectigo.com", tsa_id: "sectigo", ...tsa } });
+t(() => assert.equal(assessRowTsa(sectigoRow(new Date(sectigoGt).toISOString()), sectigoData).state, "ok"));
+t(() => assert.equal(assessRowTsa(sectigoRow(new Date(sectigoGt - 24 * 3600 * 1000 - 1000).toISOString()), sectigoData).state, "bad"));
+t(() => assert.notEqual(assessRowTsa(sectigoRow(new Date(sectigoGt - 24 * 3600 * 1000 - 1000).toISOString()), sectigoData).state, "ok"));
+t(() => assert.equal(assessRowTsa(sectigoRow(new Date(sectigoGt - 24 * 3600 * 1000 - 1000).toISOString()), sectigoData, {
+  lateFile: sectigoTok,
+  lateMeta: { authority: "https://timestamp.sectigo.com", tsa_id: "sectigo" },
+}).state, "late"));
+t(() => assert.equal(assessRowTsa(sectigoRow(new Date(sectigoGt).toISOString(), { authority: "https://freetsa.org" }), sectigoData).state, "bad"));
+t(() => assert.equal(assessRowTsa(sectigoRow(new Date(sectigoGt).toISOString(), { tsa_id: "freetsa" }), sectigoData).state, "bad"));
+t(() => assert.equal(assessRowTsa(sectigoRow(new Date(sectigoGt - 24 * 3600 * 1000 - 1000).toISOString()), sectigoData, {
+  lateFile: sectigoTok,
+  lateMeta: { authority: "https://freetsa.org", tsa_id: "sectigo" },
+}).state, "bad"));
+
+// Synthetic attacker intermediate. The public R37 leaf is embedded, and so is a leaf that
+// chains through the pinned intermediate. The SignerInfo certificate does not.
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tsa-synth-"));
+  const qx = (args) => execFileSync("openssl", args, { stdio: ["ignore", "pipe", "pipe"], cwd: dir });
+  const cnf = `[ req ]
+distinguished_name = dn
+prompt = no
+[ dn ]
+CN = unused
+[ v3_ca ]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+[ v3_int ]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+extendedKeyUsage = critical,timeStamping
+[ v3_leaf ]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,timeStamping
+[ v3_ca_signer ]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,timeStamping
+[ tsa ]
+default_tsa = tsa_config
+[ tsa_config ]
+serial = serial.txt
+digests = sha1,sha256,sha384,sha512
+signer_digest = sha256
+crypto_device = builtin
+accuracy = secs:1
+ordering = no
+tsa_name = yes
+ess_cert_id_chain = no
+ess_cert_id_alg = sha1
+default_policy = 1.2.3.4.1
+other_policies = 1.2.3.4.1
+`;
+  fs.writeFileSync(path.join(dir, "cnf"), cnf);
+  fs.writeFileSync(path.join(dir, "serial.txt"), "01\n");
+  const issue = (name, ext, ca, cakey) => {
+    qx(["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", `${name}.key`, "-out", `${name}.csr`, "-subj", `/CN=${name}`]);
+    qx(["x509", "-req", "-in", `${name}.csr`, "-CA", ca, "-CAkey", cakey, "-CAcreateserial", "-out", `${name}.pem`, "-days", "3650", "-extfile", "cnf", "-extensions", ext]);
+  };
+  qx(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "root.key", "-out", "root.pem", "-days", "3650", "-subj", "/CN=Synth Root", "-config", "cnf", "-extensions", "v3_ca"]);
+  issue("good-int", "v3_int", "root.pem", "root.key");
+  issue("atk-int", "v3_int", "root.pem", "root.key");
+  issue("good-leaf", "v3_leaf", "good-int.pem", "good-int.key");
+  issue("atk-leaf", "v3_leaf", "atk-int.pem", "atk-int.key");
+  issue("ca-signer", "v3_ca_signer", "good-int.pem", "good-int.key");
+  qx(["ts", "-reply", "-in", path.resolve(sectigoTok), "-token_out", "-out", "sec.der"]);
+  qx(["pkcs7", "-inform", "DER", "-in", "sec.der", "-print_certs", "-out", "sec-certs.pem"]);
+  const blocks = fs.readFileSync(path.join(dir, "sec-certs.pem"), "utf8").match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
+  const r37 = blocks.find((block) => {
+    const file = path.join(dir, "probe.pem");
+    fs.writeFileSync(file, block + "\n");
+    return qx(["x509", "-in", "probe.pem", "-noout", "-subject"]).toString().includes("Time Stamping Signer R37");
+  });
+  fs.writeFileSync(path.join(dir, "r37.pem"), r37 + "\n");
+  fs.writeFileSync(path.join(dir, "data.txt"), "hello synth\n");
+  qx(["ts", "-query", "-data", "data.txt", "-sha256", "-cert", "-out", "q.tsq"]);
+  qx(["ts", "-query", "-data", "data.txt", "-sha1", "-cert", "-out", "q1.tsq"]);
+  fs.writeFileSync(path.join(dir, "atk-chain.pem"), [fs.readFileSync(path.join(dir, "atk-int.pem")), fs.readFileSync(path.join(dir, "good-leaf.pem")), fs.readFileSync(path.join(dir, "r37.pem"))].join(""));
+  fs.writeFileSync(path.join(dir, "ca-chain.pem"), [fs.readFileSync(path.join(dir, "good-int.pem")), fs.readFileSync(path.join(dir, "good-leaf.pem")), fs.readFileSync(path.join(dir, "r37.pem"))].join(""));
+  const reply = (key, signer, chain, query, out) => qx(["ts", "-reply", "-config", "cnf", "-queryfile", query, "-inkey", key, "-signer", signer, "-chain", chain, "-out", out]);
+  reply("atk-leaf.key", "atk-leaf.pem", "atk-chain.pem", "q.tsq", "atk.tsr");
+  reply("good-leaf.key", "good-leaf.pem", "good-int.pem", "q.tsq", "good.tsr");
+  reply("good-leaf.key", "good-leaf.pem", "good-int.pem", "q1.tsq", "sha1.tsr");
+  reply("ca-signer.key", "ca-signer.pem", "ca-chain.pem", "q.tsq", "ca.tsr");
+  const data = fs.readFileSync(path.join(dir, "data.txt"));
+  const auth = { id: "synth", authority: "https://synthetic.example", url: "https://synthetic.example/tsr", caFile: "root.pem", untrustedFiles: ["good-int.pem"], pinChain: true };
+  const opts = { authorities: [auth], keysDir: dir };
+  const bag = (tsr) => {
+    qx(["ts", "-reply", "-in", tsr, "-token_out", "-out", "bag.der"]);
+    return qx(["pkcs7", "-inform", "DER", "-in", "bag.der", "-print_certs", "-noout"]).toString();
+  };
+  t(() => assert.match(qx(["x509", "-in", "ca-signer.pem", "-noout", "-text"]).toString(), /CA:TRUE/));
+  t(() => assert.match(bag("atk.tsr"), /Time Stamping Signer R37/));
+  t(() => assert.match(bag("atk.tsr"), /good-leaf/));
+  t(() => assert.match(bag("ca.tsr"), /Time Stamping Signer R37/));
+  t(() => assert.equal(verifyToken(data, path.join(dir, "good.tsr"), opts), true));
+  t(() => assert.equal(verifyToken(data, path.join(dir, "atk.tsr"), opts), false));
+  t(() => assert.equal(verifyToken(data, path.join(dir, "ca.tsr"), opts), false));
+  t(() => assert.equal(verifyToken(data, path.join(dir, "sha1.tsr"), opts), false));
+  t(() => assert.match(fs.readFileSync("docs/tsa-pins.md", "utf8"), /SignerInfo/));
+  const signQuery = (body) => {
+    fs.writeFileSync(path.join(dir, "live.tsq"), Buffer.from(body));
+    qx(["ts", "-reply", "-config", "cnf", "-queryfile", "live.tsq", "-inkey", "good-leaf.key", "-signer", "good-leaf.pem", "-chain", "good-int.pem", "-out", "live.tsr"]);
+    return fs.readFileSync(path.join(dir, "live.tsr"));
+  };
+  const first = { ...auth, id: "freetsa", authority: "https://freetsa.org", url: "https://freetsa.org/tsr" };
+  const second = { ...auth, id: "sectigo", authority: "https://timestamp.sectigo.com", url: "https://timestamp.sectigo.com" };
+  await ta(async () => {
+    const seen = [];
+    const saved = path.join(dir, "first.tsr");
+    const got = await requestToken(data, saved, {
+      authorities: [first, second], keysDir: dir, attempts: 2, sleep: noSleep,
+      fetchImpl: async (url, init) => { seen.push(url); return { ok: true, status: 200, arrayBuffer: async () => signQuery(init.body) }; },
+    });
+    assert.deepEqual(seen, ["https://freetsa.org/tsr"]);
+    assert.equal(got.id, "freetsa");
+    assert.equal(verifyToken(data, saved, opts), true);
+  });
+  await ta(async () => {
+    const seen = [];
+    const saved = path.join(dir, "fallback.tsr");
+    let calls = 0;
+    const got = await requestToken(data, saved, {
+      authorities: [first, second], keysDir: dir, attempts: 2, sleep: noSleep,
+      fetchImpl: async (url, init) => {
+        seen.push(url);
+        calls++;
+        if (String(url).includes("freetsa")) return resp(rejected)();
+        return { ok: true, status: 200, arrayBuffer: async () => signQuery(init.body) };
+      },
+    });
+    assert.deepEqual(seen, ["https://freetsa.org/tsr", "https://freetsa.org/tsr", "https://timestamp.sectigo.com"]);
+    assert.equal(got.id, "sectigo");
+    assert.equal(got.attempts, 1);
+    assert.equal(verifyToken(data, saved, opts), true);
+    assert.ok(calls >= 3);
+  });
+  const nonceOut = path.join(dir, "nonce.tsr");
+  await ta(async () => {
+    await assert.rejects(() => requestToken(data, nonceOut, {
+      ...opts,
+      fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => fs.readFileSync(path.join(dir, "good.tsr")) }),
+      attempts: 1,
+      sleep: noSleep,
+    }), /does not verify/);
+    assert.equal(fs.existsSync(nonceOut), false);
+  });
+}
 t(() => {
   const src = fs.readFileSync("scripts/auditor.mjs", "utf8");
   assert.match(src, /assessRowTsa/);

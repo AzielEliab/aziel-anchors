@@ -4,6 +4,7 @@
 // freetsa answers HTTP 200 with "Rejected: Error during serial number generation." when it is
 // unhealthy; that body used to be saved as anchors/tsr/<n>.tsr (statements 248, 250, 251).
 // Never write a response that has not passed verifyToken().
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -98,51 +99,143 @@ function bundleUntrusted(dir, keysDir, files) {
   return out;
 }
 
-function extractPemCerts(tsrFile, dir) {
+const IMPRINT_ALGS = { sha256: "sha256", sha384: "sha384", sha512: "sha512" };
+
+/** Message imprint from `openssl ts -reply -text`. SHA-1 and weaker algorithms are refused. */
+export function parseImprint(txt) {
+  const alg = ((/Hash Algorithm:\s*(\S+)/.exec(txt) || [])[1] || "").toLowerCase();
+  const nodeAlg = IMPRINT_ALGS[alg];
+  if (!nodeAlg) return null;
+  const idx = txt.indexOf("Message data:");
+  if (idx < 0) return null;
+  const chunks = [];
+  for (const line of txt.slice(idx).split("\n").slice(1)) {
+    if (!/^\s+[0-9a-fA-F]+\s+-/.test(line)) break;
+    const body = line.slice(line.indexOf(" - ") + 3).split(/\s{2,}/)[0] || "";
+    const hex = body.replace(/[^0-9a-fA-F]/g, "");
+    if (!hex) break;
+    chunks.push(Buffer.from(hex, "hex"));
+  }
+  const imprint = Buffer.concat(chunks);
+  if (imprint.length !== { sha256: 32, sha384: 48, sha512: 64 }[nodeAlg]) return null;
+  return { alg: nodeAlg, imprint };
+}
+
+function imprintOk(text, replyText) {
+  const parsed = parseImprint(replyText);
+  if (!parsed) return false;
+  const digest = crypto.createHash(parsed.alg).update(Buffer.isBuffer(text) ? text : Buffer.from(text)).digest();
+  return digest.equals(parsed.imprint);
+}
+
+function normSerial(value) {
+  return String(value || "").replace(/^0x/i, "").replace(/^0+/, "").toUpperCase() || "0";
+}
+
+function certSerial(file) {
+  const out = execFileSync("openssl", ["x509", "-in", file, "-noout", "-serial"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+  const m = /serial=([0-9A-Fa-f]+)/i.exec(out);
+  return m ? normSerial(m[1]) : "";
+}
+
+function certSha1(file) {
+  const out = execFileSync("openssl", ["x509", "-in", file, "-noout", "-fingerprint", "-sha1"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+  const m = /Fingerprint=([0-9A-Fa-f:]+)/.exec(out);
+  return m ? m[1].replace(/:/g, "").toUpperCase() : "";
+}
+
+function certSha256Hex(file) {
+  const der = execFileSync("openssl", ["x509", "-in", file, "-outform", "DER"], { stdio: ["ignore", "pipe", "pipe"] });
+  return crypto.createHash("sha256").update(der).digest("hex").toUpperCase();
+}
+
+function certHashMatches(file, ess) {
+  if (ess.length === 40) return certSha1(file) === ess;
+  if (ess.length === 64) return certSha256Hex(file) === ess;
+  return false;
+}
+
+function certIsCa(file) {
+  const text = execFileSync("openssl", ["x509", "-in", file, "-noout", "-text"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+  return /CA:TRUE/.test(text);
+}
+
+function certHasTimeStampingEku(file) {
+  try {
+    const text = execFileSync("openssl", ["x509", "-in", file, "-noout", "-ext", "extendedKeyUsage"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+    return /Time Stamping/.test(text) || /1\.3\.6\.1\.5\.5\.7\.3\.8/.test(text);
+  } catch {
+    return false;
+  }
+}
+
+function signerIds(cmsText) {
+  const sid = cmsText.split("signerInfos:")[1] || "";
+  const serialM = /issuerAndSerialNumber:[\s\S]*?serialNumber:\s*(?:0x)?([0-9A-Fa-f]+)/.exec(sid);
+  const essAt = sid.search(/id-smime-aa-signingCertificate/);
+  let ess = "";
+  if (essAt >= 0) {
+    const dumps = [...sid.slice(essAt, essAt + 800).matchAll(/\[HEX DUMP\]:([0-9A-Fa-f]+)/g)].map((m) => m[1].toUpperCase());
+    ess = dumps.find((h) => h.length === 40 || h.length === 64) || "";
+  }
+  return { serial: serialM ? normSerial(serialM[1]) : "", ess };
+}
+
+function locateSigner(certs, ids) {
+  if (!ids.serial && !ids.ess) return null;
+  const hits = certs.filter((file) => {
+    if (ids.serial && certSerial(file) !== ids.serial) return false;
+    if (ids.ess && !certHashMatches(file, ids.ess)) return false;
+    return true;
+  });
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function extractToken(tsrFile, dir) {
   const der = path.join(dir, "token.der");
   const pemPath = path.join(dir, "certs.pem");
   execFileSync("openssl", ["ts", "-reply", "-in", tsrFile, "-token_out", "-out", der], { stdio: "pipe" });
   execFileSync("openssl", ["pkcs7", "-inform", "DER", "-in", der, "-print_certs", "-out", pemPath], { stdio: "pipe" });
+  const cmsText = execFileSync("openssl", ["cms", "-cmsout", "-print", "-inform", "DER", "-in", der], { stdio: ["ignore", "pipe", "pipe"] }).toString();
   const blocks = fs.readFileSync(pemPath, "utf8").match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
-  return blocks.map((block, i) => {
+  const certs = blocks.map((block, i) => {
     const file = path.join(dir, `cert-${i}.pem`);
     fs.writeFileSync(file, block + "\n");
     return file;
   });
+  return { der, certs, ids: signerIds(cmsText) };
 }
 
-function isEndEntity(file) {
-  const text = execFileSync("openssl", ["x509", "-in", file, "-noout", "-text"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
-  return !/CA:TRUE/.test(text);
+// The signer is the cert named by SignerInfo, not any other cert embedded beside it.
+// Untrusted inputs are the pinned intermediates only. Token-embedded extras are not a chain.
+function signerBound(dir, tsrFile, caFile, untrustedFile) {
+  const { der, certs, ids } = extractToken(tsrFile, dir);
+  const signer = locateSigner(certs, ids);
+  if (!signer) return false;
+  if (certIsCa(signer)) return false;
+  if (!certHasTimeStampingEku(signer)) return false;
+  execFileSync("openssl", ["verify", "-purpose", "timestampsign", "-no-CAfile", "-no-CApath", "-no-CAstore", "-CAfile", caFile, "-untrusted", untrustedFile, signer], { stdio: "pipe" });
+  execFileSync("openssl", ["cms", "-verify", "-inform", "DER", "-in", der, "-nointern", "-noverify", "-certfile", signer, "-out", path.join(dir, "content.bin")], { stdio: "pipe" });
+  return true;
 }
 
-// The token carries its own chain. ts -verify can succeed against a broad trust anchor using those
-// embedded certificates, so a pinChain authority also requires the end-entity certificate to chain
-// through the pinned untrusted files alone (no system trust store, no extra certificates).
-function endEntityChains(dir, tsrFile, caFile, untrustedFile) {
-  const ees = extractPemCerts(tsrFile, dir).filter(isEndEntity);
-  if (ees.length === 0) return false;
-  for (const ee of ees) {
-    try {
-      execFileSync("openssl", ["verify", "-no-CAfile", "-no-CApath", "-no-CAstore", "-CAfile", caFile, "-untrusted", untrustedFile, ee], { stdio: "pipe" });
-      return true;
-    } catch { /* try the next end-entity certificate */ }
-  }
-  return false;
-}
-
-function verifyAgainst(text, file, auth, keysDir) {
+function verifyAgainst(text, file, auth, keysDir, { queryFile = null } = {}) {
   const files = auth.untrustedFiles || (auth.untrustedFile ? [auth.untrustedFile] : []);
   if (!auth.caFile || files.length === 0) return false;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tsa-a-"));
   try {
     if (!pinsOk(keysDir, auth)) return false;
+    const replyText = execFileSync("openssl", ["ts", "-reply", "-in", file, "-text"], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+    if (!imprintOk(text, replyText)) return false;
     const data = path.join(dir, "data.txt");
     fs.writeFileSync(data, text);
     const untrusted = bundleUntrusted(dir, keysDir, files);
     const ca = path.join(keysDir, auth.caFile);
-    execFileSync("openssl", ["ts", "-verify", "-data", data, "-in", file, "-CAfile", ca, "-untrusted", untrusted], { stdio: "pipe" });
-    if (auth.pinChain && !endEntityChains(dir, file, ca, untrusted)) return false;
+    const args = ["ts", "-verify", "-in", file, "-CAfile", ca, "-untrusted", untrusted];
+    if (queryFile) args.push("-queryfile", queryFile);
+    else args.push("-data", data);
+    execFileSync("openssl", args, { stdio: "pipe" });
+    if (auth.pinChain && !signerBound(dir, file, ca, untrusted)) return false;
     return true;
   } catch {
     return false;
@@ -202,7 +295,7 @@ export async function requestToken(text, outPath, { fetchImpl = fetch, attempts 
           fs.writeFileSync(tmp, Buffer.from(await res.arrayBuffer()));
           const info = inspectToken(tmp);
           if (!info.granted) throw new Error(`${auth.id} reply not granted (${info.status}${info.description ? ": " + info.description : ""})`);
-          if (!verifyAgainst(text, tmp, auth, keysDir)) throw new Error(`${auth.id} token does not verify against the pinned CA`);
+          if (!verifyAgainst(text, tmp, auth, keysDir, { queryFile: q })) throw new Error(`${auth.id} token does not verify against the pinned CA`);
           fs.mkdirSync(path.dirname(outPath), { recursive: true });
           fs.copyFileSync(tmp, outPath);
           return { token: outPath, gen_time: info.gen_time, attempts: i, authority: auth.authority, id: auth.id };
@@ -243,17 +336,42 @@ export function classifyTsa(row, { verify, lateVerify = () => false, now = Date.
   return Number.isFinite(at) && now - at < graceMs ? "pending" : "missing";
 }
 
+export function genTimeMs(genTime) {
+  if (!genTime) return NaN;
+  return Date.parse(String(genTime).replace(/\s+/g, " ").replace(/GMT$/, "UTC"));
+}
+
+/** Primary-path tokens only. A genTime after observed_at + grace is not witness-time evidence. */
+export function primaryGenTimeOk(observedAt, genTime, graceMs = TSA_MISSING_GRACE_MS) {
+  const at = Date.parse(observedAt);
+  const gt = genTimeMs(genTime);
+  if (!Number.isFinite(at) || !Number.isFinite(gt)) return false;
+  return gt <= at + graceMs;
+}
+
+function claimsAgree(claimed, verified) {
+  if (!verified) return false;
+  if (!claimed) return true;
+  if (claimed.authority != null && claimed.authority !== verified.authority) return false;
+  if (claimed.tsa_id != null && claimed.tsa_id !== verified.id) return false;
+  return true;
+}
+
 /**
  * Same classification the auditor uses. A late file counts only when it verifies over `text`.
  * 248, 250 and 251 stay "bad" until that happens; a rejected reply in the late path does not clear them.
+ * A primary token whose genTime is after the grace is never "ok"; only anchors/tsr/late/ can be "late".
+ * row.tsa.authority / tsa_id must match the pins that verified, and the late index is checked the same way.
  */
-export function assessRowTsa(row, text, { lateFile = null, now, keysDir, graceMs } = {}) {
+export function assessRowTsa(row, text, { lateFile = null, lateMeta = null, now, keysDir, graceMs, genTimeGraceMs = TSA_MISSING_GRACE_MS } = {}) {
   const ownToken = row.tsa && row.tsa.token;
   const own = ownToken ? matchAuthority(text, ownToken, { keysDir }) : null;
+  const ownOk = Boolean(own) && claimsAgree(row.tsa, own) && primaryGenTimeOk(row.statement && row.statement.observed_at, own.gen_time, genTimeGraceMs);
   const late = lateFile && fs.existsSync(lateFile) ? matchAuthority(text, lateFile, { keysDir }) : null;
+  const lateOk = Boolean(late) && claimsAgree(lateMeta, late);
   const state = classifyTsa(row, {
-    verify: () => Boolean(own),
-    lateVerify: () => Boolean(late),
+    verify: () => ownOk,
+    lateVerify: () => lateOk,
     now,
     graceMs,
   });

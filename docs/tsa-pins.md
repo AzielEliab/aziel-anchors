@@ -15,7 +15,7 @@ Fetched 2026-12-10 from Sectigo's published CRT hosts. `https://crt.sectigo.com`
 | `keys/sectigo-tsa-ca-r41.pem` | Sectigo Public Time Stamping CA R41, the intermediate named by the signer's AIA | http://crt.sectigo.com/SectigoPublicTimeStampingCAR41.crt | `38:B5:2F:E7:0B:DD:E4:EC:F3:4D:77:49:8D:7C:BF:E4:8E:FD:83:29:4D:CA:04:DE:01:86:8F:77:35:D2:DB:79` |
 | `keys/sectigo-usertrust-rsa-ca.pem` | USERTrust RSA Certification Authority, trust anchor of the cross-certificate | http://crt.usertrust.com/USERTrustRSACertificationAuthority.crt | `E7:93:C9:B0:2F:D8:AA:13:E2:1C:31:22:8A:CC:B0:81:19:64:3B:74:9C:89:89:64:B1:74:6D:46:C3:D4:CB:D2` |
 
-The two R46 files carry the same public key. The leaf (Sectigo Public Time Stamping Signer R37 in the token captured for the fixture) is not pinned. It has to chain through R41 and the R46 cross-certificate to the USERTrust anchor. A chain that merely reaches USERTrust through some other intermediate is refused.
+The two R46 files carry the same public key. The leaf (Sectigo Public Time Stamping Signer R37 in the token captured for the fixture) is not pinned. The signer is the certificate named by SignerInfo (issuer and serial) and the ESS signing-certificate hash, not whichever end-entity happens to be in the bag. That certificate has to be an end-entity (`CA:FALSE`) with the timeStamping extended key usage, and it has to pass `openssl verify -purpose timestampsign` through R41 and the R46 cross-certificate only. Embedding the public R37 leaf does not vouch for a signer issued by some other intermediate. A `CA:TRUE` certificate is not accepted as the signer. A chain that merely reaches USERTrust through some other intermediate is refused.
 
 Check a Sectigo token:
 
@@ -25,6 +25,6 @@ openssl ts -verify -data <statement bytes> -in <token.tsr> \
   -CAfile keys/sectigo-usertrust-rsa-ca.pem -untrusted /tmp/sectigo-tsa-chain.pem
 ```
 
-That command alone trusts certificates embedded in the token. `verifyToken` also checks that the end-entity certificate chains through the pinned files with the system trust store turned off (`openssl verify -no-CAfile -no-CApath -no-CAstore`).
+That command alone trusts certificates embedded in the token. `verifyToken` takes the signer from SignerInfo, checks that exact certificate with `-purpose timestampsign` through the pinned files only (`openssl verify -no-CAfile -no-CApath -no-CAstore`), and checks the CMS signature with `openssl cms -verify -nointern` so a different embedded certificate cannot satisfy it.
 
 freetsa tokens keep using `keys/freetsa-cacert.pem` and `keys/freetsa-tsa.crt`. A token that verifies only against the other authority's pins is refused.

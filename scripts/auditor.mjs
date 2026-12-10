@@ -1,7 +1,7 @@
 // AZRT-AUDITOR-1.0. A separate job with a separate key (AUDITOR_ED25519_PKCS8).
 // Re-verifies the whole witness log (signatures, order, RFC 3161 tokens, Rekor entries), then
 // checks that the live runtime still holds every head of the newest statement (append-only),
-// and seals its own chained, tamper-evident check receipt in audits/log.jsonl. Never writes the runtime.
+// and seals its own chained, signed check receipt in audits/log.jsonl. Never writes the runtime.
 import fs from "node:fs";
 import { LATE_DIR, assessRowTsa, readLateIndex } from "./tsa.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, verify, readJsonl, getJson, keyFor } from "./lib.mjs";
@@ -25,10 +25,11 @@ for (const row of anchors) {
   if (row.statement.prev_statement_hash !== prev) findings.push({ n, code: "ANCHOR-ORDER-BREAK" });
   const wk = keyFor("witness", n);
   if (row.public_key !== wk || !verify(wk, text, row.sig)) findings.push({ n, code: "ANCHOR-SIG-BAD" });
-  const lateFile = lateIndex[n] ? `${LATE_DIR}/${n}.tsr` : null;
+  const lateMeta = lateIndex[n] || null;
+  const lateFile = lateMeta ? `${LATE_DIR}/${n}.tsr` : null;
   // A late file counts only when it verifies over this statement. 248, 250 and 251 stay
   // AUDIT-TSA-BAD while their saved replies are rejected and no late token verifies.
-  const assessed = assessRowTsa(row, text, { lateFile });
+  const assessed = assessRowTsa(row, text, { lateFile, lateMeta });
   if (assessed.state === "ok" || assessed.state === "late") {
     tsaOk++;
     tsaIssuers.push({ n, authority: assessed.authority, tsa_id: assessed.tsa_id, late: assessed.state === "late" });
