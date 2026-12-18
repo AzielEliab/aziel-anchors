@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import { LATE_DIR, assessRowTsa, readLateIndex } from "./tsa.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, verify, readJsonl, getJson, keyFor } from "./lib.mjs";
 import { sealedWitnessFields } from "./audit-statement.mjs";
+import { loadPinnedRekorKey, verifyRekorEntry } from "./rekor-verify.mjs";
 
 export async function runAuditor({ cwd = process.cwd(), now, fetchImpl } = {}) {
   if (typeof now !== "string" || now === "") throw new Error("audit clock must be an ISO timestamp");
@@ -26,6 +27,8 @@ export async function runAuditor({ cwd = process.cwd(), now, fetchImpl } = {}) {
 async function sealAudit(now) {
 const pinnedWitness = fs.readFileSync("keys/witness.pub", "utf8").trim();
 const pinnedAuditor = fs.readFileSync("keys/auditor.pub", "utf8").trim();
+// Resolve beside this script so copied fixtures that run the auditor still find the pinned key.
+const pinnedRekor = loadPinnedRekorKey(new URL("../keys/rekor.pub", import.meta.url));
 const { key, pub } = loadKey("AUDITOR_ED25519_PKCS8");
 if (pub !== pinnedAuditor) throw new Error("auditor secret does not match keys/auditor.pub");
 if (!pinnedWitness) throw new Error("keys/witness.pub is empty");
@@ -58,10 +61,19 @@ for (const row of anchors) {
   if (row.rekor && row.rekor.uuid) {
     try {
       const j = await getJson(`https://rekor.sigstore.dev/api/v1/log/entries/${row.rekor.uuid}`);
-      const entry = j[Object.keys(j)[0]];
-      const body = JSON.parse(Buffer.from(entry.body, "base64").toString());
-      if (body.spec.data.hash.value !== sha256(text)) findings.push({ n, code: "AUDIT-REKOR-MISMATCH" });
-      else rekorOk++;
+      const entry = j[row.rekor.uuid] || j[Object.keys(j)[0]];
+      // AUD-141: body hash plus SET, logID, logIndex, RFC 6962 inclusion proof and signed
+      // checkpoint, all against the pinned Rekor key. Any failure is a finding (fail closed).
+      try {
+        verifyRekorEntry(
+          entry,
+          { statementHash: sha256(text), logIndex: row.rekor.log_index, uuid: row.rekor.uuid },
+          pinnedRekor,
+        );
+        rekorOk++;
+      } catch (verr) {
+        findings.push({ n, code: "AUDIT-REKOR-MISMATCH", detail: String(verr.code || verr.message).slice(0, 80) });
+      }
     } catch (err) {
       findings.push({ n, code: "AUDIT-REKOR-UNREACHABLE", detail: String(err.message).slice(0, 80) });
     }
