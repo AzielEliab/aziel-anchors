@@ -15,4 +15,10 @@ assert.equal(corpusHead({ tip: "abc" }).anchored, false); n++;
 const ext = await readExternalHeads(async (url) => { if (url.includes("godlock")) throw new Error("down"); return { tip: H }; });
 assert.equal(ext.godlock.anchored, false); assert.match(ext.godlock.reason, /unreachable/);
 assert.equal(ext.corpus.anchored, true); n++;
+
+// The 64-hex check is anchored at both ends: a valid head with anything before or after it is not a head.
+for (const bad of ["0x" + H, " " + H, H + "ff", H + "\n", H + "\n" + "0".repeat(64), "zz" + H, H.toUpperCase()]) {
+  assert.equal(godlockHead({ ok: true, status: "VERIFIED", errors: [], ledger_head: bad, ledger_entries: 71 }).anchored, false, JSON.stringify(bad)); n++;
+  assert.equal(corpusHead({ tip: bad }).anchored, false, JSON.stringify(bad)); n++;
+}
 console.log(`external-heads: ${n} passed`);
