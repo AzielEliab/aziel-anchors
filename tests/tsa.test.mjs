@@ -1,12 +1,15 @@
 // RFC 3161 handling: a rejected TSA reply is never a token; late tokens heal; audit verdict gate.
 // No network, no secrets. Run: node tests/tsa.test.mjs
 import assert from "node:assert/strict";
+// TSA text output and faketime follow the process time zone; pin UTC so the suite
+// gives the same result under any caller TZ (for example Pacific/Auckland).
+process.env.TZ = "UTC";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { canonicalize, readJsonl } from "../scripts/lib.mjs";
-import { TSA_AUTHORITIES, TSA_GEN_TIME_SKEW_MS, assessRowTsa, certHasTimeStampingEku, claimsAgree, classifyTsa, genTimeOk, inspectToken, locateSigner, matchAuthority, parseCmsSerial, parseReplyText, pinsOk, primaryGenTimeOk, requestToken, signerIds, verifyToken } from "../scripts/tsa.mjs";
+import { TSA_AUTHORITIES, TSA_GEN_TIME_SKEW_MS, assessRowTsa, certHasTimeStampingEku, claimsAgree, classifyTsa, genTimeOk, inspectToken, locateSigner, matchAuthority, parseCmsSerial, parseImprint, parseReplyText, pinsOk, primaryGenTimeOk, requestToken, signerIds, verifyToken } from "../scripts/tsa.mjs";
 import { gateVerdict } from "../scripts/audit-verdict-gate.mjs";
 
 globalThis.fetch = async () => { throw new Error("tests must not contact a TSA; pass fetchImpl"); };
@@ -506,4 +509,17 @@ fs.writeFileSync(noTstPath, noTst);
 t(() => assert.equal(inspectToken(noTstPath).granted, false));
 t(() => assert.equal(inspectToken(noTstPath).gen_time, null));
 t(() => assert.equal(verifyToken(sectigoData, noTstPath), false));
+
+// Message imprint source: verifyAgainst reads the imprint from the TSTInfo text, not from the
+// reply status text. Pin that call so a switch to the status text is caught.
+t(() => {
+  const src = fs.readFileSync("scripts/tsa.mjs", "utf8");
+  assert.match(src, /!imprintOk\(text, tstText \|\| ""\)/);
+  assert.doesNotMatch(src, /imprintOk\(text, statusText/);
+});
+t(() => {
+  // The imprint check itself binds the token to the exact statement bytes.
+  const parsed = parseImprint(execFileSync("openssl", ["ts", "-reply", "-in", sectigoTok, "-text"], { stdio: ["ignore", "pipe", "pipe"] }).toString());
+  assert.ok(parsed && parsed.alg === "sha256" && parsed.imprint.length === 32);
+});
 console.log(`tsa: ${n} passed`);

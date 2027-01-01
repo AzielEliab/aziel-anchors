@@ -4,14 +4,18 @@
 // and seals its own chained, signed check receipt in audits/log.jsonl. Never writes the runtime.
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { LATE_DIR, assessRowTsa, readLateIndex } from "./tsa.mjs";
+import { parseTime } from "./witness-freshness.mjs";
 import { RUNTIME, ZERO, canonicalize, sha256, loadKey, sign, verify, readJsonl, getJson, keyFor } from "./lib.mjs";
 import { sealedWitnessFields } from "./audit-statement.mjs";
 import { loadPinnedRekorKey, verifyRekorEntry } from "./rekor-verify.mjs";
 
 export async function runAuditor({ cwd = process.cwd(), now, fetchImpl } = {}) {
-  if (typeof now !== "string" || now === "") throw new Error("audit clock must be an ISO timestamp");
+  // The audit clock must be an ISO timestamp with an explicit zone. Anything else (missing, empty,
+  // whitespace, a number, a Date object, a bare date, or an unparseable string) is refused before
+  // the working directory or fetch is touched and before any receipt is sealed.
+  if (typeof now !== "string" || now.trim() === "" || parseTime(now) == null) throw new Error("audit clock must be an ISO timestamp");
   const previousCwd = process.cwd();
   const previousFetch = globalThis.fetch;
   process.chdir(cwd);
@@ -144,10 +148,17 @@ console.log(statement.verdict, "tsa_issuers", JSON.stringify(issuerCounts), JSON
   return statement;
 }
 
-function isDirectRun() {
-  const arg = process.argv[1];
+// Compare real paths on both sides. Node resolves import.meta.url through symlinks, but
+// process.argv[1] keeps the path as invoked, so a symlinked launch (bin shim, linked checkout)
+// used to look like an import and exit 0 without sealing a receipt.
+export function isDirectRun(arg = process.argv[1], moduleUrl = import.meta.url) {
   if (!arg) return false;
-  return pathToFileURL(path.resolve(arg)).href === import.meta.url;
+  const self = fileURLToPath(moduleUrl);
+  try {
+    return fs.realpathSync(path.resolve(arg)) === fs.realpathSync(self);
+  } catch {
+    return path.resolve(arg) === path.resolve(self);
+  }
 }
 
 if (isDirectRun()) {
